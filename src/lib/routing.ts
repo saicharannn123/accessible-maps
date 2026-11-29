@@ -1,5 +1,5 @@
 import { ORS_KEY, ORS_URL, OSRM_URLS } from '../config'
-import { distanceToLine, formatDistance } from './geo'
+import { distanceMeters, distanceToLine, formatDistance } from './geo'
 import type { AccessData } from './overpass'
 import { REPORT_LABELS } from './types'
 import type { LngLat, Report, RouteResult, RouteStep, RouteWarning, Settings, TravelMode } from './types'
@@ -11,6 +11,23 @@ interface BaseRoute {
   durationSeconds: number
   stepFreeVerified: boolean
   steps: RouteStep[]
+  lastMile?: RouteResult['lastMile']
+  source?: string
+}
+
+/** Extra hints for the router, from live navigation. */
+export interface RouteHints {
+  /** Direction you're traveling at the start (degrees), so a reroute doesn't send you the other way
+   * or onto a parallel one-way street going the opposite direction. */
+  heading?: number | null
+  /** How far from the start point the router may look for your road (the GPS accuracy). */
+  startRadiusMeters?: number | null
+}
+
+/** A route that couldn't be found, with a message that says why in plain words. */
+export class RouteError extends Error {
+  readonly code: string
+  constructor(message: string, code: string) { super(message); this.code = code }
 }
 
 /** ORS accepts only these incline limits for the wheelchair profile. */
@@ -91,26 +108,94 @@ const WALK_SPEED = 1.3 // m/s, about 4.7 km/h
 const ACCESSIBLE_SPEED = 1.0 // m/s, a relaxed pace of about 3.6 km/h
 
 /** Build the free OSRM request URL for a mode. Exported for tests. */
-export function osrmUrl(mode: TravelMode, points: LngLat[]): string {
+export function osrmUrl(mode: TravelMode, points: LngLat[], hints: RouteHints = {}): string {
   const base = mode === 'car' ? OSRM_URLS.car : mode === 'bike' ? OSRM_URLS.bike : OSRM_URLS.foot
   const coords = points.map((p) => `${p[0].toFixed(6)},${p[1].toFixed(6)}`).join(';')
-  return `${base}/${coords}?overview=full&geometries=geojson&steps=true`
+  let extra = ''
+  // Starting direction: only the start gets one ("270,45;" then nothing for the other points).
+  // Without it the router snaps to whichever road is nearest, and next to a pair of one-way
+  // streets (Carter Street / Carter Avenue in Lowell are 40 m apart) that can be the one going
+  // the other way, which sends you round the block.
+  if (hints.heading != null && Number.isFinite(hints.heading) && mode !== 'walk' && mode !== 'accessible') {
+    extra += `&bearings=${Math.round(((hints.heading % 360) + 360) % 360)},45${';'.repeat(points.length - 1)}`
+  }
+  if (hints.startRadiusMeters != null && Number.isFinite(hints.startRadiusMeters)) {
+    const r = Math.round(Math.min(Math.max(hints.startRadiusMeters * 2, 25), 200))
+    extra += `&radiuses=${r}${';unlimited'.repeat(points.length - 1)}`
+  }
+  return `${base}/${coords}?overview=full&geometries=geojson&steps=true${extra}`
 }
 
-async function routeWithOsrm(mode: TravelMode, points: LngLat[]): Promise<BaseRoute> {
-  const res = await fetch(osrmUrl(mode, points))
-  if (!res.ok) throw new Error(res.status === 429 ? 'The free route server is busy. Try again in a moment.' : `Routing failed (${res.status})`)
-  const data = await res.json()
+/** The router's own error codes, as plain sentences. Exported for tests. */
+export function osrmErrorMessage(mode: TravelMode, code: string | undefined, status: number): string {
   const what = mode === 'car' ? 'driving' : mode === 'bike' ? 'cycling' : 'walking'
-  if (!data.routes?.length) throw new Error(`No ${what} route found between these points.`)
+  if (status === 429) return 'The free route server is busy. Try again in a moment.'
+  if (code === 'NoRoute') return `No ${what} route connects these points on the current road data. Try a nearby street or entrance.`
+  if (code === 'NoSegment') return `There's no ${mode === 'car' ? 'drivable road' : 'path'} close enough to one of these points. Pick a spot on or next to a road.`
+  if (code === 'TooBig') return 'This trip is too long for the free route server.'
+  return `Routing failed (${status}). Try again in a moment.`
+}
+
+interface OsrmWaypoint { location: LngLat; distance?: number; name?: string }
+
+/** How far past the router's last road point the destination is before we say so. */
+export const LAST_MILE_METERS = 30
+
+/**
+ * When the destination pin isn't on a road the router can use, the route ends at the nearest
+ * drivable point instead. Say where that is, rather than drawing a line across buildings or
+ * fields to the pin. Exported for tests.
+ */
+export function lastMileFrom(mode: TravelMode, line: LngLat[], destination: LngLat, wp: OsrmWaypoint | undefined, steps: OsrmStep[]): RouteResult['lastMile'] {
+  const end = line[line.length - 1]
+  if (!end) return undefined
+  const gap = distanceMeters(end, destination)
+  // A driveway or parking aisle marked private/customers only ("restricted" to the router) at
+  // the very end: the public access point is where the route leaves the public road.
+  let access: LngLat | null = null
+  let accessRoad: string | undefined
+  if (mode === 'car') {
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const s = steps[i]
+      const restricted = (s.intersections ?? []).some((x) => x.classes?.includes('restricted'))
+      if (!restricted) { if (access) accessRoad = s.name || s.ref || undefined; break }
+      access = s.maneuver.location
+    }
+  }
+  if (gap < LAST_MILE_METERS && !access) return undefined
+  return {
+    accessPoint: access ?? end,
+    road: accessRoad ?? (wp?.name || undefined),
+    walkMeters: Math.round(access ? distanceMeters(access, destination) : gap),
+    restricted: access != null,
+  }
+}
+
+async function routeWithOsrm(mode: TravelMode, points: LngLat[], hints: RouteHints): Promise<BaseRoute> {
+  let res = await fetch(osrmUrl(mode, points, hints))
+  let data = await res.json().catch(() => null)
+  // A start radius or heading that is too strict (you're in a parking lot) can leave no road to
+  // start from: try again without them before giving up.
+  if (!res.ok && data?.code === 'NoSegment' && (hints.heading != null || hints.startRadiusMeters != null)) {
+    res = await fetch(osrmUrl(mode, points))
+    data = await res.json().catch(() => null)
+  }
+  if (!res.ok || data?.code !== 'Ok' || !data.routes?.length) {
+    throw new RouteError(osrmErrorMessage(mode, data?.code ?? (res.ok ? 'NoRoute' : undefined), res.status), data?.code ?? String(res.status))
+  }
   const r = data.routes[0]
   const walking = mode === 'walk' || mode === 'accessible'
+  const geometry: LngLat[] = r.geometry.coordinates
+  const legs: { steps?: OsrmStep[] }[] = r.legs ?? []
+  const lastLegSteps = legs[legs.length - 1]?.steps ?? []
   return {
-    steps: osrmSteps(r.legs ?? []),
-    geometry: r.geometry.coordinates,
+    steps: osrmSteps(legs),
+    geometry,
     distanceMeters: r.distance,
     durationSeconds: walking ? r.distance / (mode === 'walk' ? WALK_SPEED : ACCESSIBLE_SPEED) : r.duration,
     stepFreeVerified: false,
+    lastMile: walking ? undefined : lastMileFrom(mode, geometry, points[points.length - 1], data.waypoints?.[points.length - 1], lastLegSteps),
+    source: 'OSRM · OpenStreetMap',
   }
 }
 
@@ -119,8 +204,13 @@ interface OsrmStep {
   name?: string
   ref?: string
   destinations?: string
-  maneuver: { type: string; modifier?: string; location: LngLat; exit?: number }
+  maneuver: { type: string; modifier?: string; location: LngLat; exit?: number; bearing_after?: number }
+  intersections?: { classes?: string[] }[]
 }
+
+const COMPASS = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest']
+/** 0-360 degrees to one of eight compass words. */
+export const compassWord = (deg: number) => COMPASS[Math.round((((deg % 360) + 360) % 360) / 45) % 8]
 
 const ARROWS: Record<string, string> = {
   uturn: '↶', 'sharp right': '↱', right: '↱', 'slight right': '↗', straight: '↑',
@@ -140,7 +230,7 @@ export function osrmSteps(legs: { steps?: OsrmStep[] }[]): RouteStep[] {
       const on = road ? ` on ${road}` : ''
       const dir = modifier && modifier !== 'straight' ? modifier : null
       let text: string
-      if (type === 'depart') text = `Head out${on}`
+      if (type === 'depart') text = `Head ${s.maneuver.bearing_after != null ? compassWord(s.maneuver.bearing_after) : 'out'}${on}`
       else if (type === 'arrive') {
         // A multi-stop trip has one leg per stop; only the last one is the destination.
         if (li < legs.length - 1) text = `Arrive at stop ${li + 1}`
@@ -257,11 +347,12 @@ export async function planRoute(
   settings: Settings,
   loadAccess: (route: LngLat[]) => Promise<AccessData | null>,
   reports: Report[],
+  hints: RouteHints = {},
 ): Promise<RouteResult> {
   const mode = settings.travelMode
   const base = mode === 'accessible' && ORS_KEY
     ? await routeWithOrs(points, settings, ORS_KEY)
-    : await routeWithOsrm(mode, points)
+    : await routeWithOsrm(mode, points, hints)
   const onFoot = mode === 'walk' || mode === 'accessible'
   const access = onFoot ? await loadAccess(base.geometry).catch(() => null) : null
   return { ...base, warnings: findWarnings(base, settings, access, reports) }

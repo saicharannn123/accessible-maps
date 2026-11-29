@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import * as maplibregl from 'maplibre-gl'
 import type { ExpressionSpecification, GeoJSONSource, Map as MlMap, StyleSpecification } from 'maplibre-gl'
 import type { Feature, FeatureCollection } from 'geojson'
@@ -21,6 +21,7 @@ import type { LngLat, Report, RouteResult } from '../lib/types'
 import { timeAgo } from '../lib/reports'
 import { markerHtml, ROTATES, type DrawnMarker } from '../lib/marker'
 import { bearingDeg } from '../lib/navigation'
+import { alongTable, sliceLine } from '../lib/navTracker'
 import { registerOwnTiles, withOwnTiles } from '../lib/ownTiles'
 import { attachGlobeSpin } from '../lib/globeSpin'
 import { ROAD_REPORT_TYPES, type RoadReport } from '../lib/roadReports'
@@ -77,6 +78,13 @@ interface Props {
   navigating?: boolean
   /** Direction of the route ahead while navigating, in degrees. */
   navBearing?: number
+  /** While navigating: where to draw you (snapped onto the route when matched), which way to point,
+   * the zoom for your speed and the next turn, and whether you're moving. */
+  navView?: { at: LngLat; bearing: number; zoom: number; moving: boolean } | null
+  /** Confirmed progress along the route (meters), and where the next maneuver is. */
+  routeProgress?: { along: number; nextAlong: number } | null
+  /** Destination off the road network: a dotted walking link from the route's end to the pin. */
+  lastMile?: { from: LngLat; to: LngLat } | null
   /** How to draw your own position. */
   marker?: DrawnMarker
   /** The visitor dragged or zoomed the map themselves. */
@@ -179,6 +187,7 @@ function escapeHtml(s: string): string {
 export function MapView(props: Props) {
   const { related = [], activeRelatedId = null, onRelatedClick, dimOthers = false, markLabel = null } = props
   const { roadReports = [], activeRoadReportId = null, onRoadReportClick } = props
+  const { navView = null, routeProgress = null, lastMile = null } = props
   const { access, reports, route, from, to, stops, layers, flyTo, markPin, pickMode, signals, famous, onFamousClick, places, selectedPlaceId, myLocation, myAccuracy, follow, navigating = false, navBearing = 0, marker = 'dot', fitTo, onPlaceClick, onMapClick, onMapContext, onPinDrag, onViewChange, onUserMove, worldview, nameView, mapStyle, units, myPins, myPinFocus = null } = props
   const container = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MlMap | null>(null)
@@ -264,12 +273,32 @@ export function MapView(props: Props) {
           paint: { 'line-color': '#f5c518', 'line-width': 4, 'line-opacity': 0.7 } })
         map.addLayer({ id: 'unlit', type: 'line', source: 'lighting', filter: ['==', ['get', 'lit'], false],
           paint: { 'line-color': '#3b3b58', 'line-width': 4, 'line-opacity': 0.7, 'line-dasharray': [1, 1] } })
-        map.addLayer({ id: 'route-casing', type: 'line', source: 'route',
+        // The route. While navigating it's split by confirmed progress: the part behind you fades
+        // to gray-blue, the rest is bold blue, and the road you're on now (up to the next turn) is
+        // drawn a little wider. Widths grow with zoom so it reads at driving zooms.
+        const navLine: ExpressionSpecification = ['==', ['get', 'nav'], true]
+        map.addLayer({ id: 'route-walk', type: 'line', source: 'route', filter: ['==', ['get', 'part'], 'walk'],
           layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: { 'line-color': '#ffffff', 'line-width': 10 } })
-        map.addLayer({ id: 'route', type: 'line', source: 'route',
+          paint: { 'line-color': '#4b5563', 'line-width': 3, 'line-dasharray': [0.6, 1.8] } })
+        map.addLayer({ id: 'route-done', type: 'line', source: 'route', filter: ['==', ['get', 'part'], 'done'],
           layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: { 'line-color': '#5b3df5', 'line-width': 6 } })
+          paint: { 'line-color': '#aab8d4', 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 4, 16, 8, 19, 14] } })
+        map.addLayer({ id: 'route-casing', type: 'line', source: 'route', filter: ['in', ['get', 'part'], ['literal', ['ahead', 'current']]],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: {
+            'line-color': ['case', navLine, '#0a2a72', '#ffffff'],
+            // Zoom has to be the outer expression; the driving/planning choice goes inside each stop.
+            'line-width': ['interpolate', ['linear'], ['zoom'], 12, ['case', navLine, 7, 10], 16, ['case', navLine, 13, 10], 19, ['case', navLine, 21, 10]],
+          } })
+        map.addLayer({ id: 'route', type: 'line', source: 'route', filter: ['in', ['get', 'part'], ['literal', ['ahead', 'current']]],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: {
+            'line-color': ['case', navLine, '#1565ff', '#5b3df5'],
+            'line-width': ['interpolate', ['linear'], ['zoom'], 12, ['case', navLine, 4, 6], 16, ['case', navLine, 9, 6], 19, ['case', navLine, 16, 6]],
+          } })
+        map.addLayer({ id: 'route-current', type: 'line', source: 'route', filter: ['==', ['get', 'part'], 'current'],
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: { 'line-color': '#1565ff', 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 6, 16, 12, 19, 20] } })
         map.addLayer({ id: 'obstacles', type: 'circle', source: 'obstacles',
           paint: { 'circle-radius': 4, 'circle-color': '#b45309', 'circle-stroke-color': '#fff', 'circle-stroke-width': 1 } })
         map.addLayer({ id: 'restrooms', type: 'circle', source: 'restrooms',
@@ -356,6 +385,7 @@ export function MapView(props: Props) {
         // The position itself is an HTML marker (see below), so it can be a dot, an arrow, a walker…
 
         map.on('click', 'places', (e) => {
+          if (navigatingRef.current) return // stray taps while driving open nothing
           const id = e.features?.[0]?.properties?.id
           if (id) placeClickRef.current(String(id))
         })
@@ -371,22 +401,26 @@ export function MapView(props: Props) {
             'symbol-sort-key': ['case', ['get', 'active'], 1, 0],
           } })
         map.on('click', 'road-reports', (e) => {
+          if (navigatingRef.current) return // stray taps while driving open nothing
           const id = e.features?.[0]?.properties?.id
           if (id) roadClickRef.current?.(String(id))
         })
 
         map.on('click', 'related', (e) => {
+          if (navigatingRef.current) return // stray taps while driving open nothing
           const id = e.features?.[0]?.properties?.id
           if (id) relatedClickRef.current?.(String(id))
         })
 
         map.on('click', 'famous', (e) => {
+          if (navigatingRef.current) return // stray taps while driving open nothing
           const id = e.features?.[0]?.properties?.id
           const p = famousRef.current.find((f) => f.id === id)
           if (p) famousClickRef.current(p)
         })
 
         map.on('click', 'restrooms', (e) => {
+          if (navigatingRef.current) return // stray taps while driving open nothing
           const p = e.features?.[0]?.properties
           if (!p) return
           const accessText = { yes: 'Wheelchair accessible', limited: 'Partly accessible', no: 'Not wheelchair accessible', unknown: 'Accessibility unknown' }[p.wheelchair as string]
@@ -398,6 +432,7 @@ export function MapView(props: Props) {
           ).addTo(map)
         })
         map.on('click', 'reports', (e) => {
+          if (navigatingRef.current) return // stray taps while driving open nothing
           const p = e.features?.[0]?.properties
           if (!p) return
           new maplibregl.Popup().setLngLat(e.lngLat).setHTML(
@@ -447,11 +482,24 @@ export function MapView(props: Props) {
       map.on('moveend', placeOceans)
       map.on('style.load', placeOceans)
       // Only real drags/zooms by the visitor carry an originalEvent; our own camera moves don't.
-      map.on('dragstart', (e) => { if (e.originalEvent) userMoveRef.current() })
-      // Zooming or turning the map yourself also means you're exploring: live location stops
-      // pulling the map back until you tap the locate button.
+      // While navigating, a real drag (not a brushed tap) pauses following until Recenter.
+      let dragFrom: { x: number; y: number } | null = null
+      map.on('dragstart', (e) => {
+        if (!e.originalEvent) return
+        if (!navigatingRef.current) { userMoveRef.current(); return }
+        const t = (e.originalEvent as TouchEvent).touches?.[0] ?? (e.originalEvent as MouseEvent)
+        dragFrom = { x: t.clientX, y: t.clientY }
+      })
+      map.on('drag', (e) => {
+        if (!dragFrom || !e.originalEvent) return
+        const t = (e.originalEvent as TouchEvent).touches?.[0] ?? (e.originalEvent as MouseEvent)
+        if (t && Math.hypot(t.clientX - dragFrom.x, t.clientY - dragFrom.y) > 24) { dragFrom = null; userMoveRef.current() }
+      })
+      map.on('dragend', () => { dragFrom = null })
+      // Zooming or turning the map yourself also means you're exploring: live location (and the
+      // driving camera) stop pulling the map back until you tap Recenter or the locate button.
       for (const ev of ['zoomstart', 'rotatestart', 'pitchstart'] as const) {
-        map.on(ev, (e) => { if (e.originalEvent && !navigatingRef.current) userMoveRef.current() })
+        map.on(ev, (e) => { if (e.originalEvent) userMoveRef.current() })
       }
       // Zoomed out, grab the globe and spin it any way you like, over the poles too.
       map.once('load', () => { detachSpin = attachGlobeSpin(map, () => userMoveRef.current()) })
@@ -522,7 +570,6 @@ export function MapView(props: Props) {
 
   useEffect(() => {
     if (!ready) return
-    setData('route', route ? { type: 'FeatureCollection', features: [line(route.geometry)] } : empty)
     setData('warnings', {
       type: 'FeatureCollection',
       features: (route?.warnings ?? []).filter((w) => w.coords).map((w) => point(w.coords!)),
@@ -538,6 +585,31 @@ export function MapView(props: Props) {
     }
   }, [route, ready])
 
+  // The route line, split by confirmed progress while navigating. Only progress that the tracker
+  // confirmed counts, so crossing the line at an intersection never grays out the wrong part.
+  const routeAlong = useMemo(() => (route ? alongTable(route.geometry) : []), [route])
+  const progAlong = routeProgress?.along ?? null, progNext = routeProgress?.nextAlong ?? null
+  useEffect(() => {
+    if (!ready) return
+    if (!route) { setData('route', empty); return }
+    const total = routeAlong[routeAlong.length - 1] ?? 0
+    const feats: Feature[] = []
+    if (navigating && progAlong != null && progNext != null) {
+      const a = Math.min(Math.max(progAlong, 0), total)
+      const n = Math.min(Math.max(progNext, a), total)
+      const done = sliceLine(route.geometry, routeAlong, 0, a)
+      const current = sliceLine(route.geometry, routeAlong, a, n)
+      const ahead = sliceLine(route.geometry, routeAlong, n, total)
+      if (done.length > 1) feats.push(line(done, { part: 'done', nav: true }))
+      if (ahead.length > 1) feats.push(line(ahead, { part: 'ahead', nav: true }))
+      if (current.length > 1) feats.push(line(current, { part: 'current', nav: true }))
+    } else {
+      feats.push(line(route.geometry, { part: 'ahead', nav: navigating }))
+    }
+    if (lastMile) feats.push(line([lastMile.from, lastMile.to], { part: 'walk' }))
+    setData('route', { type: 'FeatureCollection', features: feats })
+  }, [route, routeAlong, progAlong, progNext, navigating, lastMile, ready])
+
   // Trip pins: start, numbered stops and destination, each draggable to fine-tune the spot.
   const pinMarkers = useRef<maplibregl.Marker[]>([])
   const pinKeys = useRef<Set<string>>(new Set())
@@ -549,7 +621,7 @@ export function MapView(props: Props) {
     const before = pinKeys.current
     pinKeys.current = new Set()
     const pins: { role: 'from' | 'to' | number; at: LngLat }[] = [
-      ...(from ? [{ role: 'from' as const, at: from }] : []),
+      ...(from && !navigating ? [{ role: 'from' as const, at: from }] : []),
       ...stops.map((at, i) => ({ role: i, at })),
       ...(to ? [{ role: 'to' as const, at: to }] : []),
     ]
@@ -562,8 +634,10 @@ export function MapView(props: Props) {
       pinKeys.current.add(key)
       if (!before.has(key)) el.classList.add('drop')
       el.innerHTML = role === 'from' ? pinSvg('#16a34a') : role === 'to' ? PIN_SVG : pinSvg('#f59e0b', String(role + 1))
-      el.title = role === 'from' ? 'Start (drag to move)' : role === 'to' ? 'Destination (drag to move)' : `Stop ${role + 1} (drag to move)`
-      const marker = new maplibregl.Marker({ element: el, draggable: true, anchor: 'bottom' })
+      el.title = navigating ? (role === 'to' ? 'Destination' : `Stop ${Number(role) + 1}`)
+        : role === 'from' ? 'Start (drag to move)' : role === 'to' ? 'Destination (drag to move)' : `Stop ${role + 1} (drag to move)`
+      // Mid-trip the pins stay put: a brush of the finger must not move your destination.
+      const marker = new maplibregl.Marker({ element: el, draggable: !navigating, anchor: 'bottom' })
         .setLngLat(at)
         .addTo(map)
       marker.on('dragend', () => {
@@ -572,7 +646,7 @@ export function MapView(props: Props) {
       })
       return marker
     })
-  }, [from, to, stops, ready])
+  }, [from, to, stops, ready, navigating])
 
   useEffect(() => {
     const map = mapRef.current
@@ -654,7 +728,9 @@ export function MapView(props: Props) {
     headingFrom.current = myLocation
     setMovedHeading(bearingDeg(last, myLocation))
   }, [myLocation])
-  const heading = navigating ? navBearing : movedHeading
+  const heading = navigating ? (navView?.bearing ?? navBearing) : movedHeading
+  // While navigating, draw the car where the tracker puts it: on the road when matched.
+  const markerAt = navigating && navView ? navView.at : myLocation
 
   // Your position marker. Arrow-like markers turn with the map so they point the real direction.
   const meMarker = useRef<maplibregl.Marker | null>(null)
@@ -662,13 +738,13 @@ export function MapView(props: Props) {
   useEffect(() => {
     const map = mapRef.current
     if (!ready || !map) return
-    if (!myLocation) { meMarker.current?.remove(); meMarker.current = null; return }
+    if (!markerAt) { meMarker.current?.remove(); meMarker.current = null; return }
     if (!meMarker.current) {
       const el = document.createElement('div')
       el.className = 'me-marker'
       el.setAttribute('aria-label', 'Your location')
       meMarker.current = new maplibregl.Marker({ element: el, anchor: 'center', rotationAlignment: 'map', pitchAlignment: 'viewport' })
-        .setLngLat(myLocation).addTo(map)
+        .setLngLat(markerAt).addTo(map)
     }
     const m = meMarker.current
     const el = m.getElement()
@@ -679,8 +755,10 @@ export function MapView(props: Props) {
       m.setRotationAlignment(ROTATES[marker] ? 'map' : 'viewport')
     }
     el.classList.toggle('no-heading', ROTATES[marker] && heading == null)
-    glideMarker(m, myLocation, ROTATES[marker] ? heading ?? 0 : 0, glide)
-  }, [myLocation, marker, heading, ready])
+    glideMarker(m, markerAt, ROTATES[marker] ? heading ?? 0 : 0, glide)
+  // markerAt is a fresh array each render only when the position really changes.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [markerAt?.[0], markerAt?.[1], marker, heading, ready])
   useEffect(() => () => { meMarker.current?.remove(); cancelAnimationFrame(glide.current.raf) }, [])
 
   // Follow the visitor. The first fix jumps straight there (a long animated flight across the
@@ -692,12 +770,25 @@ export function MapView(props: Props) {
     const map = mapRef.current
     if (!ready || !map || !myLocation || !follow) return
     if (navigating) {
-      // Close up, turned the way you're going, with you in the lower part of the screen so
-      // more of the road ahead shows above the direction banner.
-      lastFollowed.current = myLocation
+      // Driving view: close up, turned the way you're going, with you low on the screen so the
+      // road ahead and the next turn show between the direction banner and the trip bar.
+      const at = navView?.at ?? myLocation
+      lastFollowed.current = at
       const driving = marker === 'car'
-      map.easeTo({ center: myLocation, zoom: driving ? 16.8 : 17.5, bearing: navBearing, pitch: driving ? 58 : 45, duration: GLIDE_MS, easing: (t) => t,
-        offset: [0, Math.round(map.getContainer().clientHeight * 0.18)] })
+      const h = map.getContainer().clientHeight
+      const banner = document.querySelector('.nav-banner')?.getBoundingClientRect().bottom ?? 150
+      const footer = document.querySelector('.nav-footer')?.getBoundingClientRect().top ?? h - 90
+      const top = Math.min(Math.max(banner, 0), h * 0.4), bottom = Math.max(Math.min(footer, h), h * 0.6)
+      const y = top + (bottom - top) * 0.74 // about three quarters of the way down the open map
+      // Ease the zoom a step at a time (speed and turns change it) so the camera never jumps.
+      const want = navView?.zoom ?? (driving ? 17 : 17.5)
+      const cur = map.getZoom()
+      const zoom = Math.abs(want - cur) > 2 ? want : cur + Math.max(-0.35, Math.min(0.35, want - cur))
+      const bearing = navView?.bearing ?? navBearing
+      // Stopped: hold the view still (no creeping, no spinning on GPS wobble).
+      if (navView && !navView.moving && map.isMoving()) return
+      map.easeTo({ center: at, zoom, bearing, pitch: driving ? 55 : 45, duration: GLIDE_MS, easing: (t) => t,
+        offset: [0, Math.round(y - h / 2)] })
       return
     }
     const last = lastFollowed.current
@@ -709,7 +800,34 @@ export function MapView(props: Props) {
     if (map.isMoving() || distanceMeters(last, myLocation) < 8) return
     lastFollowed.current = myLocation
     map.easeTo({ center: myLocation, duration: 500 })
-  }, [myLocation, follow, ready, navigating, navBearing, marker])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myLocation, follow, ready, navigating, navBearing, marker, navView?.at?.[0], navView?.at?.[1], navView?.zoom, navView?.bearing])
+
+  // Driving mode: hide shop/POI icons and our own place pins so the road, the route and the next
+  // turn stand out. Road names, traffic reports and your trip pins stay. Restored when you finish.
+  useEffect(() => {
+    const map = mapRef.current
+    if (!ready || !map) return
+    const apply = () => {
+      const style = map.getStyle()
+      if (!style) return
+      for (const l of style.layers) {
+        const busy = ('source-layer' in l && (l['source-layer'] === 'poi' || l['source-layer'] === 'aerodrome_label'))
+          || DRIVE_HIDDEN.includes(l.id)
+        if (!busy) continue
+        if (navigating) {
+          if (map.getLayoutProperty(l.id, 'visibility') !== 'none') { map.setLayoutProperty(l.id, 'visibility', 'none'); hiddenForDrive.current.add(l.id) }
+        } else if (hiddenForDrive.current.has(l.id)) {
+          map.setLayoutProperty(l.id, 'visibility', 'visible')
+        }
+      }
+      if (!navigating) hiddenForDrive.current.clear()
+    }
+    apply()
+    map.on('style.load', apply)
+    return () => { map.off('style.load', apply) }
+  }, [navigating, ready])
+  const hiddenForDrive = useRef(new Set<string>())
 
   // Leaving navigation: flatten the map and point it north again.
   const navigatingRef = useRef(navigating)
@@ -859,6 +977,9 @@ function applyNames(map: MlMap, nameView: string | null) {
     if (map.getLayer(id)) map.setLayoutProperty(id, 'text-field', renameExpression(field, nameView) as never)
   }
 }
+
+/** Our own pin layers that are hidden while driving (see the driving-mode effect). */
+const DRIVE_HIDDEN = ['famous', 'related', 'related-halo', 'places', 'places-selected', 'restrooms', 'reports', 'obstacles', 'signals', 'me-halo']
 
 const APP_SOURCES = ['route', 'restrooms', 'lighting', 'reports', 'obstacles', 'warnings', 'endpoints', 'signals', 'famous', 'related', 'places', 'road-reports', 'me', WV_SOURCE]
 

@@ -20,7 +20,8 @@ import { loadSignals, SIGNAL_MIN_ZOOM, type Signal } from './lib/signals'
 import { loadFamous, FAMOUS_MIN_ZOOM, FAMOUS_MAX_ZOOM, type FamousPlace } from './lib/famous'
 import { addHistory, loadHistory, saveHistory, type HistoryEntry, type HistoryItem } from './lib/history'
 import { planRoute } from './lib/routing'
-import { navProgress, stepPositions } from './lib/navigation'
+import { stepPositions } from './lib/navigation'
+import { alongTable as trackAlong, driveZoom, gpsQuality, initialTrack, progressOf, trackFix, type TrackFix, type TrackState } from './lib/navTracker'
 import { ROAD_REPORT_IDS, ROAD_REPORT_TYPES, samplePoints } from './lib/roadReports'
 import { alertsAhead, alertText, alongTable, projectOnLine, roadAt } from './lib/roadAlerts'
 import { useMotion, useRoadReports } from './lib/useRoadReports'
@@ -471,7 +472,11 @@ export default function App() {
     }).catch(() => {})
   }, [])
 
+  // While navigating, a stray tap on the map must not change the trip: only "pick on map" for a
+  // road report uses taps then. (Read through a ref: navigation state is worked out further down.)
+  const navigatingNow = useRef(false)
   const onMapClick = useCallback((c: LngLat) => {
+    if (navigatingNow.current && pick !== 'road-report') return
     setMapMenu(null)
     if (pick === 'my-pin') { dropMyPin(c); setPick(null); return }
     setRrActive(null)
@@ -502,11 +507,13 @@ export default function App() {
   }
 
   const onMapContext = useCallback((c: LngLat, screen: { x: number; y: number }) => {
+    if (navigatingNow.current) return // no "Directions to here" mid-trip; use Change destination
     setMapMenu({ at: c, x: screen.x, y: screen.y, name: null })
     reverseGeocode(c).then((p) => setMapMenu((m) => (m && m.at === c ? { ...m, name: p ? p.name : null } : m))).catch(() => {})
   }, [])
 
   const onPinDrag = useCallback((role: 'from' | 'to' | number, c: LngLat) => {
+    if (navigatingNow.current) return
     if (role === 'from' || role === 'to') dropPin(role, c)
     else {
       const st = stopsRef.current.filter((x) => x.place)[role] // pins are drawn for filled stops only
@@ -582,6 +589,10 @@ export default function App() {
   // Turn-by-turn mode; it ends by itself when you leave the Go tab or clear the destination.
   const [navOn, setNavOn] = useState(false)
   const navigating = navOn && tab === 'route' && to != null
+  useEffect(() => { navigatingNow.current = navigating })
+  const [rerouteFailed, setRerouteFailed] = useState(false)
+  // The direction to hand the router when starting from your live position (set further down).
+  const routeHeadingRef = useRef<number | null>(null)
 
   const findRoute = async () => {
     if (!fromPlace || !to) return
@@ -590,13 +601,18 @@ export default function App() {
     setRouting(true); setRouteState((rs) => ({ key, route: navigating && rs.key === key ? rs.route : null, error: null }))
     try {
       const points = [fromPlace.coords, ...stopPlaces.map((p) => p.coords), to.coords]
-      setRouteState({ key, route: await planRoute(points, settings, loadRouteAccess, reports), error: null })
+      // From your live position, tell the router which way you're going and how precise the fix
+      // is, so it starts you on the right road (not a parallel one-way going the other way).
+      const live = from == null
+      const hints = live ? { heading: routeHeadingRef.current, startRadiusMeters: loc.accuracy } : {}
+      setRouteState({ key, route: await planRoute(points, settings, loadRouteAccess, reports, hints), error: null })
+      setRerouteFailed(false)
       if (!navigating) setSheetOpen(true)
       // Skip the moment before a dropped pin gets its street name; the named trip is saved next.
       if (to.name !== 'Dropped pin' && from?.name !== 'Dropped pin') remember({ kind: 'route', from, to, mode: settings.travelMode })
     } catch (e) {
-      // Mid-trip, a failed reroute keeps the old route rather than leaving you with nothing.
-      if (navigating) setRouteState((rs) => ({ ...rs, key, error: null }))
+      // Mid-trip, a failed reroute keeps the old route rather than leaving you with nothing, and says so.
+      if (navigating) { setRouteState((rs) => ({ ...rs, key, error: null })); setRerouteFailed(true) }
       else setRouteState({ key, route: null, error: e instanceof Error ? e.message : 'Routing failed' })
     } finally {
       setRouting(false)
@@ -628,7 +644,35 @@ export default function App() {
     </div>
   )
   const stepAlong = useMemo(() => (route ? stepPositions(route) : []), [route])
-  const nav = navigating && route && myLocation ? navProgress(route, myLocation, stepAlong) : null
+  const lineAlong = useMemo(() => (route ? trackAlong(route.geometry) : []), [route])
+  // Live progress: each GPS reading moves you along the route only when it fits (see navTracker.ts).
+  const navFix: TrackFix | null = useMemo(() => loc.fix
+    ? { at: [loc.fix.lng, loc.fix.lat], accuracy: loc.fix.accuracy, speed: loc.fix.speed, heading: loc.fix.heading, time: loc.fix.at }
+    : myLocation ? { at: myLocation, accuracy: loc.accuracy ?? 20, speed: null, heading: null, time: Date.now() } : null,
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [loc.fix, myLocation])
+  const [track, setTrack] = useState<TrackState>(initialTrack)
+  const [trackedFix, setTrackedFix] = useState<TrackFix | null>(null)
+  if (navigating && route && navFix && (navFix !== trackedFix || track.route !== route)) {
+    setTrackedFix(navFix)
+    setTrack(trackFix(track, route, lineAlong, navFix))
+  } else if (!navigating && track.route) {
+    setTrack(initialTrack()); setTrackedFix(null)
+  }
+  // A reading that stops arriving goes stale on screen: tick once a second while navigating.
+  const [navClock, setNavClock] = useState(() => Date.now())
+  useEffect(() => {
+    if (!navigating) return
+    const t = window.setInterval(() => setNavClock(Date.now()), 1000)
+    return () => window.clearInterval(t)
+  }, [navigating])
+  const gps = navigating ? (loc.fix ? gpsQuality(track.lastFix, Math.max(navClock, track.lastFix?.time ?? 0)) : track.quality) : 'none'
+  const tracked = navigating && route && track.route === route && track.shown
+  const navBase = tracked ? progressOf(track, route, stepAlong, lineAlong) : null
+  const nav = navBase ? { ...navBase, bearing: track.bearing, offRouteMeters: track.offMeters } : null
+  // Before you've moved off, show the first instruction ("Head west on Carter Avenue").
+  const atStart = nav != null && track.stopped && track.along < 15 && nav.nextStep === 1 && route != null && route.steps.length > 1
+  routeHeadingRef.current = navigating && track.lastFix ? (track.speed != null && track.speed > 2 ? track.bearing : (track.snapped ? track.bearing : null)) : null
   const say = useCallback((text: string) => {
     try {
       if (!voiceOn || !('speechSynthesis' in window)) return
@@ -640,24 +684,43 @@ export default function App() {
     // Navigation always runs from where you are now.
     if (from) setFrom(null)
     if (loc.status !== 'live') loc.start()
-    setNavOn(true); setFollow(true); setSheetOpen(false); setPick(null)
+    setNavOn(true); setFollow(true); setSheetOpen(false); setPick(null); setRerouteFailed(false)
     // Speaking once from the tap unlocks the voice on iPhone for the rest of the trip.
     say('Starting route.')
   }
-  const endNav = () => { setNavOn(false); setSheetOpen(true); try { window.speechSynthesis?.cancel() } catch { /* ignore */ } }
+  const endNav = () => { setNavOn(false); setSheetOpen(true); setTripMenu(false); try { window.speechSynthesis?.cancel() } catch { /* ignore */ } }
+  // The only way to replace the destination mid-trip: leave the drive view and pick a new one.
+  const changeDestination = () => {
+    endNav()
+    setTab('route'); setActiveField('to'); setPick(null)
+    window.setTimeout(() => document.querySelector<HTMLInputElement>('input[placeholder^="Choose a destination"]')?.focus(), 50)
+  }
+  const [tripMenu, setTripMenu] = useState(false)
+  // A short note that fades by itself, for things that can't be done right now (reporting while moving).
+  const [navNote, setNavNote] = useState<string | null>(null)
+  useEffect(() => {
+    if (!navNote) return
+    const t = window.setTimeout(() => setNavNote(null), 3500)
+    return () => window.clearTimeout(t)
+  }, [navNote])
   // Announce each new step once, and arrival.
   const spoken = useRef('')
   const navStep = nav && route ? route.steps[nav.nextStep] : null
   useEffect(() => {
     if (!nav || !navStep) return
     const key = nav.arrived ? 'arrived' : `${tripKey}|${nav.nextStep}`
-    if (spoken.current === key) return
+    if (spoken.current === key || gps !== 'good') return
     spoken.current = key
     say(nav.arrived ? 'You have arrived.' : `In ${formatDistance(nav.toNextMeters)}, ${navStep.text}`)
   })
   // ---- Community road reports ----
   // Shared reports around you, the map, and your whole route. Faster updates while navigating.
   const motion = useMotion(loc.status === 'live' ? myLocation : null, loc.accuracy)
+  // Start moving with the report panel open: fold it away with a short note instead.
+  useEffect(() => {
+    if (!navigating || !rrSheet || !motion.moving) return
+    setRrSheet(false); setNavNote('Reporting opens when you\'re stopped')
+  }, [navigating, rrSheet, motion.moving])
   const routeSamples = useMemo(() => (route ? samplePoints(route.geometry) : []), [route])
   const rrPoints = useMemo(() => [...(myLocation ? [myLocation] : []), mapCenter, ...routeSamples], [myLocation, mapCenter, routeSamples])
   const rr = useRoadReports(rrPoints, navigating ? 20_000 : 45_000)
@@ -700,7 +763,7 @@ export default function App() {
   const [navBannerBottom, setNavBannerBottom] = useState(0)
   useEffect(() => {
     const el = navBannerRef.current
-    if (!el || !shownAlert) return
+    if (!el) return
     const b = el.offsetTop + el.offsetHeight
     if (b !== navBannerBottom) setNavBannerBottom(b)
   })
@@ -713,11 +776,13 @@ export default function App() {
     return { heading: motion.heading, road: null }
   }
 
-  // Off the route by more than a street's width: plan again from here, at most every 12 seconds.
+  // Off the route, confirmed over several good readings (never on weak or old GPS): plan again from
+  // where you are and the way you're heading, at most every 8 seconds. The new route replaces the
+  // line, next instruction, distance and arrival time together.
   const lastReroute = useRef(0)
-  const offRoute = nav != null && !nav.arrived && nav.offRouteMeters > 40 && (loc.accuracy ?? 0) < 60
+  const offRoute = nav != null && !nav.arrived && track.offRoute && gps === 'good'
   useEffect(() => {
-    if (!offRoute || routing || Date.now() - lastReroute.current < 12000) return
+    if (!offRoute || routing || Date.now() - lastReroute.current < 8000) return
     lastReroute.current = Date.now()
     findRouteRef.current()
   }, [offRoute, routing, myLocation])
@@ -826,6 +891,14 @@ export default function App() {
         follow={follow && loc.status === 'live'}
         navigating={navigating}
         navBearing={nav?.bearing ?? 0}
+        navView={navigating && track.shown ? {
+          at: track.shown,
+          bearing: track.bearing,
+          zoom: settings.travelMode === 'car' ? driveZoom(track.speed, nav?.toNextMeters ?? null) : 17.5,
+          moving: !track.stopped,
+        } : null}
+        routeProgress={nav && route ? { along: track.along, nextAlong: stepAlong[nav.nextStep] ?? track.along } : null}
+        lastMile={route?.lastMile && to ? { from: route.lastMile.accessPoint, to: to.coords } : null}
         marker={resolveMarker(settings.marker ?? 'auto', navigating, settings.travelMode)}
         onUserMove={() => { setFollow(false); setUserPanned(true) }}
         fitTo={fitTo}
@@ -856,6 +929,10 @@ export default function App() {
         <div className="nav-banner" role="status" aria-live="polite" ref={navBannerRef}>
           {nav?.arrived ? (
             <><span className="nav-arrow" aria-hidden="true">⚑</span><div className="nav-text"><strong>You have arrived</strong><span>{to?.name}</span></div></>
+          ) : nav && navStep && atStart && route ? (
+            <><span className="nav-arrow" aria-hidden="true">↑</span>
+              <div className="nav-text"><strong>{route.steps[0].text}</strong>
+                <span className="nav-then">Then in {formatDistance(nav.toNextMeters)}: {navStep.text}</span></div></>
           ) : nav && navStep ? (
             <><span className="nav-arrow" aria-hidden="true">{navStep.icon}</span>
               <div className="nav-text"><span className="nav-dist">{formatDistance(nav.toNextMeters)}</span><strong>{navStep.text}</strong>
@@ -867,6 +944,20 @@ export default function App() {
           {offRoute && routing && <span className="nav-reroute">Rerouting…</span>}
         </div>
       )}
+      {navigating && (gps === 'weak' || gps === 'stale' || (rerouteFailed && !routing)) && (
+        <div className={`nav-gps ${gps === 'good' ? 'reroute-failed' : gps}`} role="status" aria-live="polite"
+          style={navBannerBottom ? { top: navBannerBottom + 8 } : undefined}>
+          {gps === 'stale' ? 'GPS signal lost · holding your last position until it returns'
+            : gps === 'weak' ? `Weak GPS (±${Math.round(track.lastFix?.accuracy ?? 0)} m) · waiting for a better fix before the next turn`
+            : 'Couldn\'t find a new route from here. Keep going safely; trying again…'}
+        </div>
+      )}
+      {navigating && !follow && (
+        <button type="button" className="nav-recenter" onClick={() => setFollow(true)}>
+          <span aria-hidden="true">➤</span> Recenter
+        </button>
+      )}
+      {navigating && navNote && <div className="nav-note" role="status">{navNote}</div>}
 
       {navigating && shownAlert && (
         <div className="rr-alert" role="alert" style={{ '--rr': ROAD_REPORT_TYPES[shownAlert.report.type].color, ...(navBannerBottom ? { top: navBannerBottom + 8 } : {}) } as CSSProperties}>
@@ -892,13 +983,14 @@ export default function App() {
             <strong>{nav ? formatDuration((route!.durationSeconds * nav.remainingMeters) / Math.max(route!.distanceMeters, 1)) : '—'}</strong>
             <span>{nav ? `${formatDistance(nav.remainingMeters)} · arrive ${new Date(now.getTime() + (route!.durationSeconds * nav.remainingMeters * 1000) / Math.max(route!.distanceMeters, 1)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : 'Getting ready'}</span>
           </div>
-          {!follow && <button type="button" className="nav-btn" onClick={() => setFollow(true)}>Re-center</button>}
           <button type="button" className="nav-btn icon rr-nav-btn" aria-expanded={rrSheet} aria-label="Report something on the road" title="Report something on the road"
-            onClick={() => { setRrSheet((o) => !o); setMarkerMenu(false); setPick(null) }}>⚠️</button>
-          <button type="button" className="nav-btn icon" aria-expanded={markerMenu} aria-label="Change your location marker" title="Change your location marker"
-            onClick={() => setMarkerMenu((o) => !o)}>
-            <span className="marker-preview small" dangerouslySetInnerHTML={{ __html: markerHtml(resolveMarker(settings.marker ?? 'auto', true, settings.travelMode)) }} />
-          </button>
+            onClick={() => {
+              // Moving: a short note instead of a big panel over the map and directions.
+              if (motion.moving && !rrSheet) { setNavNote('Reporting opens when you\'re stopped'); return }
+              setRrSheet((o) => !o); setMarkerMenu(false); setTripMenu(false); setPick(null)
+            }}>⚠️</button>
+          <button type="button" className="nav-btn icon" aria-expanded={tripMenu} aria-label="Trip options" title="Trip options"
+            onClick={() => { setTripMenu((o) => !o); setMarkerMenu(false); setRrSheet(false) }}>⋯</button>
           <button type="button" className="nav-btn icon" aria-pressed={voiceOn} aria-label={voiceOn ? 'Mute voice' : 'Turn voice on'}
             onClick={() => { setVoiceOn((v) => !v); try { window.speechSynthesis?.cancel() } catch { /* ignore */ } }}>{voiceOn ? '🔊' : '🔇'}</button>
           <button type="button" className="nav-btn end" onClick={endNav}>{nav?.arrived ? 'Done' : 'End'}</button>
@@ -927,6 +1019,17 @@ export default function App() {
         </div>
       )}
 
+      {navigating && tripMenu && (
+        <div className="marker-sheet" role="dialog" aria-label="Trip options">
+          <div className="marker-sheet-head"><strong>Trip options</strong>
+            <button type="button" className="icon-btn" aria-label="Close" onClick={() => setTripMenu(false)}>✕</button></div>
+          <button type="button" className="primary change-dest" onClick={changeDestination}>Change destination</button>
+          <p className="muted small">Taps on the map never change your trip while you drive.</p>
+          <button type="button" className="chip" onClick={() => { setTripMenu(false); setMarkerMenu(true) }}>
+            <span className="marker-preview small" dangerouslySetInnerHTML={{ __html: markerHtml(resolveMarker(settings.marker ?? 'auto', true, settings.travelMode)) }} /> Your marker
+          </button>
+        </div>
+      )}
       {navigating && markerMenu && (
         <div className="marker-sheet" role="dialog" aria-label="Your location marker">
           <div className="marker-sheet-head"><strong>Your marker</strong>
@@ -1236,6 +1339,13 @@ export default function App() {
                   <span aria-hidden="true">➤</span> Start
                 </button>
                 {to && <p className="route-to"><span className="muted">To</span> <strong>{to.name}</strong>{to.detail ? <span className="muted">, {to.detail}</span> : null}</p>}
+                {route.lastMile && (
+                  <p className="warn last-mile">
+                    {route.lastMile.restricted
+                      ? <>The last stretch is a private or customers-only road. The route takes you to the public access point{route.lastMile.road ? ` on ${route.lastMile.road}` : ''}; the destination is {formatDistance(route.lastMile.walkMeters)} from there.</>
+                      : <>{to?.name ?? 'The destination'} isn't on a {mode === 'car' ? 'drivable road' : 'routable path'}. The route ends at the nearest {mode === 'car' ? 'drivable ' : ''}point{route.lastMile.road ? ` on ${route.lastMile.road}` : ''}, {formatDistance(route.lastMile.walkMeters)} away (dotted line).</>}
+                  </p>
+                )}
                 {mode === 'accessible' && (
                   <p className={route.stepFreeVerified ? 'ok' : 'warn'}>
                     {route.stepFreeVerified ? 'Avoids steps' : 'Not verified step-free'}
