@@ -514,6 +514,24 @@ section > .search input:focus { background-color: #fff; }
 .speedo.over .speedo-now { background: #dc2626; }
 .speedo.over .speedo-unit { color: #fff; }
 .app.navigating .locate-btn { display: none; }
+/* GPS trouble or a failed reroute: a slim strip under the next-turn banner, never over the route. */
+.nav-gps { position: absolute; z-index: 5; top: calc(max(var(--gap), env(safe-area-inset-top)) + 100px); left: var(--gap); right: var(--gap);
+  max-width: 560px; margin: 0 auto; padding: 8px 14px; border-radius: 14px; font-size: .85rem; font-weight: 700;
+  background: #fef3c7; color: #5b3a00; box-shadow: 0 6px 18px rgba(23,18,58,.25); }
+.nav-gps.stale { background: #fee2e2; color: #7f1d1d; }
+.nav-gps.reroute-failed { background: #e0e7ff; color: #1e1b4b; }
+/* After you drag or zoom to look around: one clear way back to following the car. */
+.nav-recenter { position: absolute; z-index: 5; left: 50%; transform: translateX(-50%);
+  bottom: calc(max(var(--gap), env(safe-area-inset-bottom)) + 80px); display: flex; align-items: center; gap: 8px;
+  border: 0; border-radius: 999px; padding: 12px 20px; font: inherit; font-weight: 800; cursor: pointer;
+  background: #fff; color: #1565ff; box-shadow: 0 8px 24px rgba(23,18,58,.35); }
+.nav-recenter span { display: inline-block; transform: rotate(-90deg); }
+/* A short note that fades on its own (e.g. reporting while moving). */
+.nav-note { position: absolute; z-index: 6; left: 50%; transform: translateX(-50%); bottom: calc(max(var(--gap), env(safe-area-inset-bottom)) + 140px);
+  max-width: calc(100% - 2 * var(--gap)); padding: 8px 14px; border-radius: 999px; background: var(--ink); color: #fff;
+  font-size: .85rem; font-weight: 700; box-shadow: 0 6px 18px rgba(23,18,58,.35); pointer-events: none; animation: rise .25s var(--ease); }
+.marker-sheet .change-dest { width: 100%; margin-bottom: 6px; }
+.last-mile { font-size: .9rem; }
 
 /* Your position marker and its picker */
 .me-marker { width: 44px; height: 44px; display: grid; place-items: center; pointer-events: none; }

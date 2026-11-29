@@ -97,6 +97,17 @@ export interface RouteResult {
   stepFreeVerified: boolean
   warnings: RouteWarning[]
   steps: RouteStep[]
+  /** The destination isn't on a road the router can use: where to stop, and how far it is on foot. */
+  lastMile?: {
+    /** The last drivable public point (where the drawn route ends, or where a private road begins). */
+    accessPoint: LngLat
+    road?: string
+    walkMeters: number
+    /** True when the final stretch is a private/customers-only road. */
+    restricted: boolean
+  }
+  /** Who calculated the route, for the "data from" line. */
+  source?: string
 }
 
 export interface Settings {
