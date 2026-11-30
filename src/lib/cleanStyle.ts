@@ -129,7 +129,17 @@ function restyle(style: StyleSpecification, C: Palette, walkways: boolean): Styl
         paint(l, { 'text-color': C.textSoft, ...halo })
         l.layout = { ...(l.layout ?? {}), 'text-transform': 'uppercase', 'text-letter-spacing': 0.08 } as Layer['layout']
       } else if (id.startsWith('label_') || id === 'airport') paint(l, { 'text-color': C.text, ...halo })
-      else if (id.startsWith('highway-name')) paint(l, { 'text-color': C.textSoft, ...halo })
+      else if (id.startsWith('highway-name')) {
+        // Road names: darker, with a wider halo, and a size that grows with the zoom so they stay
+        // readable on a phone at street level.
+        const path = id.includes('path')
+        const major = id.includes('major')
+        paint(l, { 'text-color': path ? C.textSoft : C.text, 'text-halo-color': C.halo, 'text-halo-width': 2, 'text-halo-blur': 0.2 })
+        l.layout = { ...(l.layout ?? {}), 'text-size': path
+          ? ['interpolate', ['linear'], ['zoom'], 15, 10, 18, 12.5]
+          : major ? ['interpolate', ['linear'], ['zoom'], 12, 11, 15, 13.5, 18, 16]
+          : ['interpolate', ['linear'], ['zoom'], 13, 10.5, 16, 13, 18, 15] } as Layer['layout']
+      }
     }
   }
   return s

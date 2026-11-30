@@ -15,6 +15,8 @@ interface Props {
   hideLabel?: boolean
   /** Called when the box gets focus (e.g. so a map tap fills this box). */
   onFocus?: () => void
+  /** A checked postal code replacing a guessed one in the bar, as [guessed, checked]. */
+  zipFix?: [string, string]
 }
 
 let nextId = 0
@@ -23,7 +25,7 @@ let nextId = 0
  * A maps-style search box: suggestions as you type, nearest first, typo-tolerant.
  * Enter picks the highlighted (or top) suggestion, even if it is still loading.
  */
-export function SearchBox({ label, placeholder, value, onSelect, extraOptions = [], near, hideLabel, onFocus }: Props) {
+export function SearchBox({ label, placeholder, value, onSelect, extraOptions = [], near, hideLabel, onFocus, zipFix }: Props) {
   const [text, setText] = useState(value ? searchBarText(value) : '')
   const [found, setFound] = useState<(SearchResults & { query: string }) | null>(null)
   const [open, setOpen] = useState(false)
@@ -42,6 +44,13 @@ export function SearchBox({ label, placeholder, value, onSelect, extraOptions = 
   if (value !== shownValue) {
     setShownValue(value)
     setText(value ? searchBarText(value) : '')
+  }
+
+  const fixKey = zipFix?.join('>')
+  const [shownFix, setShownFix] = useState(fixKey)
+  if (fixKey !== shownFix) {
+    setShownFix(fixKey)
+    if (zipFix && new RegExp(`\\b${zipFix[0]}$`).test(text)) setText(text.replace(new RegExp(`\\b${zipFix[0]}$`), zipFix[1]))
   }
 
   const query = text.trim()

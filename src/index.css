@@ -63,8 +63,8 @@ button { cursor: pointer; }
 
 /* Map controls move left of the panel on wide screens. */
 @media (min-width: 721px) {
-  .app .maplibregl-ctrl-top-right { right: calc(var(--panel-w) + var(--gap)); top: 4px; }
-  .app .maplibregl-ctrl-bottom-right { right: calc(var(--panel-w) + var(--gap)); bottom: calc(var(--dock-h) + var(--gap) * 2); }
+  .app .map .maplibregl-ctrl-top-right { right: calc(var(--panel-w) + var(--gap)); top: 4px; }
+  .app .map .maplibregl-ctrl-bottom-right { right: calc(var(--panel-w) + var(--gap)); bottom: calc(var(--dock-h) + var(--gap) * 2); }
   .maplibregl-ctrl-group { border-radius: 14px !important; overflow: hidden; }
   .app .locate-btn { right: calc(var(--panel-w) + var(--gap) + 10px); }
 }
@@ -162,7 +162,7 @@ section h2 { font-size: 1rem; margin: 8px 0 0; }
   .dock button { flex: 1; min-width: 0; padding: 6px 4px; min-height: 52px; }
   .topbar { right: 56px; }
   .brand-tag { display: none; }
-  .app .maplibregl-ctrl-bottom-right { bottom: calc(var(--dock-h) + var(--gap) * 2); }
+  .app .map .maplibregl-ctrl-bottom-right { bottom: calc(var(--dock-h) + var(--gap) * 2); }
   .brand { padding: 6px 14px 6px 8px; }
   .layer-toggles { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
   .layer-toggles button { padding: 6px 10px; font-size: .82rem; white-space: nowrap; }
@@ -694,25 +694,43 @@ section > .search input:focus { background-color: #fff; }
 .related-more { align-self: flex-start; }
 
 /* Details card: photo (or map preview) on top, then overview, details and actions. */
-.details-card { position: relative; padding: 0; gap: 0; overflow: hidden; }
+.details-card { position: relative; padding: 0; gap: 0; overflow: hidden; overflow: clip; }
 .details-back { padding: 10px 14px 0; }
 .details-back .back { margin: 0; }
 .details-media { position: relative; }
 .details-figure { margin: 0; }
-.details-photo { display: block; width: 100%; aspect-ratio: 16 / 10; max-height: 230px; object-fit: cover; background: var(--brand-soft); }
+.details-photo { display: block; width: 100%; aspect-ratio: 16 / 10; height: auto; max-height: 230px; object-fit: cover; background: var(--brand-soft); }
 .details-back + .details-media { margin-top: 10px; }
 .photo-credit { font-size: .72rem; line-height: 1.35; color: #6b7280; padding: 6px 14px 0; overflow-wrap: anywhere; }
 .photo-credit a { color: inherit; }
-.details-nophoto { position: relative; aspect-ratio: 16 / 9; max-height: 190px; width: 100%; background: var(--brand-soft); }
+.details-nophoto { position: relative; height: 190px; width: 100%; background: var(--brand-soft); overflow: hidden; }
 .details-nophoto .mini-map { position: absolute; inset: 0; }
-.mini-map .maplibregl-ctrl-attrib { font-size: 10px; }
+/* The preview's credit sits in its own strip along the bottom edge, clear of the badge (top left)
+   and the close button (top right). Main-map control offsets above only apply to .map. */
+.media-credit { display: block; font-size: .7rem; line-height: 1.35; color: #6b7280; padding: 5px 14px 0; overflow-wrap: anywhere; }
+.media-credit a { color: inherit; }
+.media-credit.on-map { position: absolute; left: 0; right: 0; bottom: 0; z-index: 2; padding: 3px 8px; color: #374151;
+  background: rgba(255,255,255,.86); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.media-badge { position: absolute; left: 10px; top: 10px; z-index: 2; max-width: calc(100% - 64px); background: rgba(23,18,58,.84); color: #fff;
+  font-size: .75rem; font-weight: 600; padding: 4px 10px; border-radius: 999px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.details-figure { position: relative; }
+.media-modes { display: flex; gap: 6px; padding: 8px 14px 0; overflow-x: auto; scrollbar-width: none; }
+.media-modes button { flex: none; border: 1px solid var(--line); background: #fff; color: var(--ink); font: inherit; font-size: .8rem; font-weight: 700;
+  padding: 5px 12px; border-radius: 999px; cursor: pointer; min-height: 32px; }
+.media-modes button.active { background: var(--brand); border-color: var(--brand); color: #fff; }
+.media-modes button:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
+.details-actions { margin: 8px 16px 0; flex-wrap: nowrap; }
+.show-on-map { align-self: flex-start; }
+.details-actions button, .details-actions .save-btn { min-height: 44px; }
+.property-line { margin: 0; color: #166534; }
+.zip-note { margin-top: 2px !important; }
 .mini-pin { width: 26px; height: 34px; background: var(--brand); clip-path: path('M13 0C5.8 0 0 5.8 0 13c0 9.4 13 21 13 21s13-11.6 13-21C26 5.8 20.2 0 13 0z');
   filter: drop-shadow(0 2px 3px rgba(0,0,0,.35)); }
 .mini-pin::after { content: ''; position: absolute; left: 8px; top: 8px; width: 10px; height: 10px; border-radius: 50%; background: #fff; }
-.nophoto-badge { position: absolute; left: 10px; top: 10px; z-index: 2; background: rgba(23,18,58,.82); color: #fff; font-size: .75rem; font-weight: 600;
-  padding: 4px 10px; border-radius: 999px; }
 .details-card .pin-close { position: absolute; top: 10px; right: 10px; z-index: 3; }
-.details-body { display: flex; flex-direction: column; gap: 6px; padding: 12px 16px 14px; }
+.details-head { display: flex; flex-direction: column; gap: 6px; padding: 12px 16px 0; }
+.details-body { display: flex; flex-direction: column; gap: 6px; padding: 8px 16px 14px; }
+.details-head h2 { font-size: 1.25rem; font-weight: 800; color: var(--ink); margin: 0; }
 .details-body h2 { font-size: 1.25rem; font-weight: 800; color: var(--ink); margin: 0; padding-right: 0; }
 .details-kind { align-self: flex-start; font-size: .78rem; font-weight: 700; color: var(--brand-dark); background: var(--brand-soft); border-radius: 999px; padding: 3px 10px; }
 .details-address p { margin: 0; color: #374151; }
@@ -735,7 +753,22 @@ section > .search input:focus { background-color: #fff; }
 @media (prefers-reduced-motion: reduce) { .skeleton { animation: none; } }
 @media (max-width: 720px) {
   .details-photo, .details-photo.skeleton { max-height: 170px; }
-  .details-nophoto { max-height: 150px; }
+  /* Phones: a short picture, then name, address, Directions and Save, so all of it sits above
+     the fold of the half-open sheet. */
+  .details-nophoto { height: 104px; }
+  .details-photo, .details-photo.skeleton { max-height: 104px; aspect-ratio: auto; height: 104px; }
+  .media-credit:not(.on-map) { padding-top: 3px; }
+  .media-modes { padding-top: 6px; }
+  .media-modes button { min-height: 28px; padding: 2px 11px; font-size: .78rem; }
+  .details-head { gap: 4px; padding-top: 8px; }
+  .details-head h2 { font-size: 1.15rem; }
+  /* Directions and Save stay pinned to the bottom of the sheet, in thumb reach, while the card scrolls. */
+  .panel.has-card .panel-head { display: none; }
+  .details-head .selected-kicker { display: none; }
+  .media-credit.on-photo { position: absolute; left: 0; right: 0; bottom: 0; z-index: 2; padding: 3px 8px; color: #374151;
+    background: rgba(255,255,255,.86); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .details-actions { position: sticky; bottom: 0; z-index: 4; margin: 6px 0 0; padding: 8px 16px calc(8px + env(safe-area-inset-bottom, 0px));
+    background: rgba(255,255,255,.97); box-shadow: 0 -6px 14px -10px rgba(23,18,58,.35); }
 }
 .details-facts .is-open { color: #15803d; }
 .details-facts .is-closed { color: #b91c1c; }
@@ -796,3 +829,7 @@ section > .search input:focus { background-color: #fff; }
 }
 /* While an alert shows, the map buttons step down below it rather than hide behind it. */
 .app.navigating.rr-alerting .maplibregl-ctrl-top-right { top: 330px; transition: top .2s var(--ease); }
+@media (max-width: 720px) {
+  /* Keep the sheet title short on phones so the place card starts higher. */
+  .panel-head h1 { font-size: 1.25rem; line-height: 1.2; }
+}

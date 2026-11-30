@@ -367,12 +367,25 @@ export function MapView(props: Props) {
         map.addLayer({ id: 'places', type: 'symbol', source: 'places',
           layout: {
             'icon-image': ['concat', 'cat-', ['get', 'category']],
-            'icon-size': ['case', ['==', ['get', 'selected'], true], 1.1, 0.8],
+            // Bigger as you zoom in, and the selected one bigger still (zoom must be the outer expression).
+            'icon-size': ['interpolate', ['linear'], ['zoom'],
+              11, ['case', ['==', ['get', 'selected'], true], 1, 0.65],
+              15, ['case', ['==', ['get', 'selected'], true], 1.15, 0.85],
+              18, ['case', ['==', ['get', 'selected'], true], 1.3, 1]],
             'icon-anchor': 'bottom',
             'icon-allow-overlap': true,
             'icon-ignore-placement': true,
+            // Names appear at street level, where there's room for them.
+            'text-field': ['step', ['zoom'], '', 16, ['get', 'name']],
+            'text-font': ['Noto Sans Bold'],
+            'text-size': ['interpolate', ['linear'], ['zoom'], 16, 11.5, 19, 14],
+            'text-anchor': 'top',
+            'text-offset': [0, 0.3],
+            'text-max-width': 9,
+            'text-optional': true,
             'symbol-sort-key': ['case', ['==', ['get', 'selected'], true], 1, 0],
-          } })
+          },
+          paint: { 'text-color': '#2b2350', 'text-halo-color': '#ffffff', 'text-halo-width': 1.8 } })
         // Accuracy halo: meters turned into pixels for the current zoom (2^zoom doubles each level).
         map.addLayer({ id: 'me-halo', type: 'circle', source: 'me',
           paint: {
@@ -661,7 +674,7 @@ export function MapView(props: Props) {
     setData('places', {
       type: 'FeatureCollection',
       features: places.map((p) => point(p.coords, {
-        id: p.id, category: p.category, color: CATEGORY_BY_ID[p.category]?.color ?? '#1a5fd6', selected: p.id === selectedPlaceId,
+        id: p.id, name: p.name, category: p.category, color: CATEGORY_BY_ID[p.category]?.color ?? '#1a5fd6', selected: p.id === selectedPlaceId,
       })),
     })
   }, [places, selectedPlaceId, ready])
@@ -854,7 +867,7 @@ export function MapView(props: Props) {
     const map = mapRef.current
     if (!flyTo || !map) return
     // On phones the bottom sheet covers the lower part of the map, so aim above it.
-    const offset: [number, number] = window.innerWidth <= 720 ? [0, -Math.round(window.innerHeight * 0.3)] : [-200, -30]
+    const offset = pinOffset(map.getContainer())
     if (flyTo.keepZoom) map.easeTo({ center: flyTo.at, offset, duration: 600 })
     else map.flyTo({ center: flyTo.at, zoom: flyTo.zoom ?? Math.max(map.getZoom(), 15), offset })
   }, [flyTo])
@@ -1002,6 +1015,25 @@ function carryOverAppLayers(prev: StyleSpecification | undefined, next: StyleSpe
 const RESTYLES: Partial<Record<MapStyleId, (s: StyleSpecification) => StyleSpecification>> = { clean: cleanStyle, signature: signatureStyle }
 
 /** The style to open with: a URL, or for our own looks the restyled style JSON. */
+/**
+ * Where to put a selected pin so it isn't hidden: on phones, halfway between the top bar and the
+ * top of the bottom sheet (whatever height the sheet has right now); on wide screens, left of the panel.
+ */
+export function pinOffset(container: HTMLElement): [number, number] {
+  const box = container.getBoundingClientRect()
+  const panel = document.querySelector('.panel')?.getBoundingClientRect()
+  if (window.innerWidth <= 720) {
+    // Picking a place opens the sheet halfway (58% of the screen above the dock), and the sheet may
+    // still be sliding, so aim for where its top edge will settle rather than where it is now.
+    const dock = document.querySelector('.dock')?.getBoundingClientRect()
+    const above = dock ? box.bottom - dock.top + 10 : 90
+    const top = box.top + 64 // brand badge
+    const bottom = Math.max(top + 60, box.bottom - above - box.height * 0.58)
+    return [0, Math.round((top + bottom) / 2 - (box.top + box.height / 2))]
+  }
+  return [panel ? -Math.round(Math.min(panel.width, box.width / 2) / 2) : -200, -30]
+}
+
 export async function loadBaseStyle(look: MapStyleId): Promise<string | StyleSpecification> {
   const url = MAP_STYLES[look].url
   const restyle = RESTYLES[look] ?? ((s: StyleSpecification) => s)

@@ -1,6 +1,7 @@
 import { OSM_API_URL } from '../config'
 import { cityStatePostal, cleanPostcode } from './address'
 import { fetchWithTimeout, type NearbyPlace, type Wheelchair } from './places'
+import { checkUsPostcode, matchAddress, osmAround, streetPhoto, type AddressProperty, type PostcodeCheck, type StreetPhoto } from './imagery'
 import { safeWebUrl } from './safeUrl'
 import type { LngLat, Place } from './types'
 
@@ -68,6 +69,15 @@ export interface PlaceFacts {
   toiletsWheelchair?: Wheelchair
   osm?: string
   wikidata?: string
+  /** The named place confirmed at this address (same address, inside or around the building). */
+  property?: Pick<AddressProperty, 'name' | 'kind' | 'osm' | 'how'>
+  /** Buildings and units that share this exact address. */
+  buildings?: number
+  units?: number
+  /** How the ZIP code was checked, when the map data itself had none. */
+  postcodeCheck?: PostcodeCheck
+  /** Nearest open street-level photo (Panoramax), when there is one. */
+  streetPhoto?: StreetPhoto
   /** Some source didn't answer, so the card may be missing something. */
   partial?: boolean
 }
@@ -277,51 +287,79 @@ export async function loadDetails(t: DetailTarget, signal?: AbortSignal): Promis
   const soft = <T,>(p: Promise<T>): Promise<T | undefined> => p.catch((e) => { aborted(signal); void e; partial = true; return undefined })
 
   // 1. The OSM object's own tags.
-  const tags = (t.osm ? await soft(osmTags(t.osm, signal)) : null) ?? {}
+  const own = (t.osm ? await soft(osmTags(t.osm, signal)) : null) ?? {}
   aborted(signal)
-  const wikidata = (/^Q\d+$/.test(tags.wikidata ?? '') ? tags.wikidata : undefined) ?? t.wikidata
 
-  // 2. Its Wikidata item, if the data names one.
+  // 2. A plain address: which named place (if any) is really there? Only places at the same
+  //    address, inside the building or in a small named complex around it count; anything else
+  //    nearby belongs under Related places, never on this card.
+  const housenumber = own['addr:housenumber'] ?? /^(\d+[A-Za-z]?)\s/.exec(t.street ?? t.name)?.[1]
+  const streetName = own['addr:street'] ?? (t.street ?? t.name).replace(/^\d+[A-Za-z]?\s+/, '')
+  const isAddress = !own.name && !!housenumber
+  const match = isAddress ? await soft(osmAround(t.coords, signal).then((els) => matchAddress(els, { osm: t.osm, coords: t.coords, housenumber, street: streetName }))) : undefined
+  aborted(signal)
+  const property = match?.property
+  // The property's own tags fill in what the building lacks (photo, website, hours, access…).
+  const tags: Record<string, string> = property ? { ...property.tags, ...own } : own
+  const info = property ? { ...own, ...property.tags } : own
+  const wikidata = (/^Q\d+$/.test(info.wikidata ?? '') ? info.wikidata : undefined) ?? t.wikidata
+
+  // 3. Its Wikidata item, if the data names one.
   const entity = wikidata ? await soft(wikidataEntity(wikidata, signal)) : undefined
   aborted(signal)
 
-  // 3. Photo and description at the same time.
-  const file = commonsFile(claim(entity, 'P18')) ?? commonsFile(tags.wikimedia_commons) ?? commonsFile(tags.image) ?? commonsFile(t.photo)
-  const enwiki = entity?.sitelinks?.enwiki?.title ?? (/^en:/.test(tags.wikipedia ?? '') ? tags.wikipedia.slice(3) : undefined)
-  const [photo, wiki] = await Promise.all([
+  // 4. Photo, description, street-level photo and the ZIP check, all at once.
+  const country = (tags['addr:country'] ?? t.country)?.toUpperCase()
+  const file = commonsFile(claim(entity, 'P18')) ?? commonsFile(info.wikimedia_commons) ?? commonsFile(info.image) ?? commonsFile(t.photo)
+  const enwiki = entity?.sitelinks?.enwiki?.title ?? (/^en:/.test(info.wikipedia ?? '') ? info.wikipedia.slice(3) : undefined)
+  const town = tags['addr:city'] ?? t.area?.split(',')[0]?.trim()
+  const checkZip = country === 'US' && isAddress && !own['addr:postcode'] && !!streetName
+  const [photo, wiki, street, zip] = await Promise.all([
     file ? soft(commonsPhoto(file, signal)) : undefined,
     enwiki ? soft(wikipediaSummary(enwiki, signal)) : undefined,
+    // Optional extras: a missing answer here doesn't make the card "partial".
+    streetPhoto(t.coords, signal).catch(() => { aborted(signal); return undefined }),
+    checkZip ? checkUsPostcode({ housenumber: housenumber!, street: streetName, town, guessed: t.postcode }, signal).catch(() => { aborted(signal); return undefined }) : undefined,
   ])
   aborted(signal)
 
   const wdDesc = entity?.descriptions?.en?.value
   const about: PlaceFacts['about'] = wiki?.text ? { text: wiki.text, source: 'Wikipedia', url: wiki.url ?? safeWebUrl(t.wiki) }
-    : tags.description ? { text: shortAbout(tags.description), source: 'OpenStreetMap' }
+    : info.description ? { text: shortAbout(info.description), source: 'OpenStreetMap' }
     : wdDesc ? { text: wdDesc[0].toUpperCase() + wdDesc.slice(1) + (/[.!?]$/.test(wdDesc) ? '' : '.'), source: 'Wikidata', url: `https://www.wikidata.org/wiki/${wikidata}` }
     : t.about ? { text: t.about[0].toUpperCase() + t.about.slice(1) + (/[.!?]$/.test(t.about) ? '' : '.'), source: 'Wikidata', url: wikidata ? `https://www.wikidata.org/wiki/${wikidata}` : undefined }
     : undefined
 
-  const country = (tags['addr:country'] ?? t.country)?.toUpperCase()
-  const tagStreet = [tags['addr:housenumber'], tags['addr:street']].filter(Boolean).join(' ')
-  const postcode = cleanPostcode(tags['addr:postcode'], country) ?? t.postcode
-  const tagArea = tags['addr:city'] ? cityStatePostal({ city: tags['addr:city'], state: tags['addr:state'], postcode, country }) : ''
+  const tagStreet = [own['addr:housenumber'], own['addr:street']].filter(Boolean).join(' ')
+  const postcode = cleanPostcode(own['addr:postcode'], country) ?? zip?.postcode ?? t.postcode
+  const tagArea = own['addr:city'] ? cityStatePostal({ city: own['addr:city'], state: own['addr:state'], postcode, country }) : ''
+  // The area line came with the geocoder's ZIP; swap in the checked one.
+  const area = tagArea || (t.area && zip?.guessed && postcode ? t.area.replace(zip.guessed, postcode) : t.area)
+  const units = match?.units ?? 0
+  let kind = kindFromTags(own) ?? t.kind
+  if (kind === 'Address' && /^(residential|apartments)$/.test(own.building ?? '') && (units > 2 || (match?.buildings ?? 0) > 1)) kind = 'Apartment building'
 
   const facts: PlaceFacts = {
-    kind: kindFromTags(tags) ?? t.kind,
+    kind,
     street: tagStreet || t.street,
-    area: tagArea || t.area,
+    area,
     postcode,
     country,
     about,
     photo,
-    hours: tags.opening_hours ?? t.hours,
-    website: safeWebUrl(tags.website ?? tags['contact:website'] ?? tags.url ?? t.website ?? claim(entity, 'P856')),
-    phone: tags.phone ?? tags['contact:phone'] ?? t.phone,
-    wheelchair: tags.wheelchair ? wheelchairOf(tags.wheelchair) : (t.wheelchair ?? 'unknown'),
-    wheelchairNote: tags['wheelchair:description:en'] ?? tags['wheelchair:description'],
-    toiletsWheelchair: tags['toilets:wheelchair'] ? wheelchairOf(tags['toilets:wheelchair']) : undefined,
+    hours: info.opening_hours ?? t.hours,
+    website: safeWebUrl(info.website ?? info['contact:website'] ?? info.url ?? t.website ?? claim(entity, 'P856')),
+    phone: info.phone ?? info['contact:phone'] ?? t.phone,
+    wheelchair: info.wheelchair ? wheelchairOf(info.wheelchair) : (t.wheelchair ?? 'unknown'),
+    wheelchairNote: info['wheelchair:description:en'] ?? info['wheelchair:description'],
+    toiletsWheelchair: info['toilets:wheelchair'] ? wheelchairOf(info['toilets:wheelchair']) : undefined,
     osm: t.osm,
     wikidata,
+    property: property ? { name: property.name, kind: property.kind, osm: property.osm, how: property.how } : undefined,
+    buildings: match?.buildings,
+    units: units || undefined,
+    postcodeCheck: zip,
+    streetPhoto: street,
     partial,
   }
   if (!partial) cache.set(t.key, facts)

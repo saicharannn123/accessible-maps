@@ -1091,7 +1091,7 @@ export default function App() {
         </div>
       )}
 
-      <aside ref={panelRef} className={`panel ${sheetOpen ? 'open' : 'closed'} sheet-${sheet}`}>
+      <aside ref={panelRef} className={`panel ${sheetOpen ? 'open' : 'closed'} sheet-${sheet}${detailTarget ? ' has-card' : ''}`}>
         <button type="button" className="sheet-handle" onClick={() => setSheet((s) => (s === 'peek' ? 'half' : s === 'half' ? 'full' : 'peek'))}
           aria-label={sheet === 'peek' ? 'Show panel' : sheet === 'half' ? 'Expand panel' : 'Hide panel'} />
         <div className="panel-scroll" ref={panelScroll}>
@@ -1107,6 +1107,7 @@ export default function App() {
             {!selected && <>
             <SearchBox label="" placeholder="Search a place, address or city" value={null}
               near={searchCenter}
+              zipFix={searchPin && !activeSpotObj && detailFacts?.postcodeCheck?.guessed ? [detailFacts.postcodeCheck.guessed, detailFacts.postcodeCheck.postcode] : undefined}
               onSelect={(p) => {
                 if (!p) return
                 // The place becomes the selected place: its pin, its related spots, and the center for categories.

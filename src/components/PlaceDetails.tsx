@@ -4,6 +4,7 @@ import { loadBaseStyle } from './MapView'
 import type { MapStyleId } from '../config'
 import { postalCodeName } from '../lib/address'
 import type { DetailTarget, PlaceFacts } from '../lib/details'
+import { mapillaryLink, satelliteFor, satelliteStyle, type SatelliteSource } from '../lib/imagery'
 import { openStatus } from '../lib/hours'
 import type { Wheelchair } from '../lib/places'
 import { safeWebUrl, telHref } from '../lib/safeUrl'
@@ -36,15 +37,26 @@ interface Props {
 
 const host = (url: string) => { try { return new URL(url).hostname.replace(/^www\./, '') } catch { return url } }
 
-/** The details card for one selected place: photo (or map preview), overview, details and actions. */
+type MediaMode = 'photo' | 'map' | 'satellite' | 'street'
+const MODE_LABEL: Record<MediaMode, string> = { photo: 'Photo', map: 'Map', satellite: 'Satellite', street: 'Street-level' }
+const HOW: Record<string, string> = {
+  'same address': 'listed at this address',
+  'inside the building': 'inside this building',
+  'around the building': 'this building is part of it',
+}
+
+/** The details card for one selected place: imagery (photo, map, satellite, street-level), overview, details and actions. */
 export function PlaceDetails({ target, facts, mapLook, now, kicker = 'Selected place', back, onClose, onDirections, onShowOnMap, save, footer }: Props) {
   const loading = facts == null
   const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  const [picked, setPicked] = useState<MediaMode | null>(null)
   const photo = facts?.photo && facts.photo.src !== failedSrc ? facts.photo : undefined
-  const kind = facts?.kind ?? target.kind
-  const street = facts?.street ?? target.street
+  const street = facts?.streetPhoto && facts.streetPhoto.src !== failedSrc ? facts.streetPhoto : undefined
+  const property = facts?.property
+  const kind = property?.kind ?? facts?.kind ?? target.kind
+  const streetLine = facts?.street ?? target.street
   const area = facts?.area ?? target.area
-  const oneLine = !street && !area ? target.address : undefined
+  const oneLine = !streetLine && !area ? target.address : undefined
   const postcode = facts?.postcode ?? target.postcode
   const country = facts?.country ?? target.country
   const hours = facts?.hours ?? target.hours
@@ -52,48 +64,104 @@ export function PlaceDetails({ target, facts, mapLook, now, kicker = 'Selected p
   const website = facts?.website ?? safeWebUrl(target.website)
   const phone = facts?.phone ?? target.phone
   const wc: Wheelchair = facts?.wheelchair ?? target.wheelchair ?? 'unknown'
-  const isAddress = kind === 'Address' || (!kind && !!street && target.name === street)
-  const showName = target.name
+  const isAddress = !property && (facts?.kind === 'Address' || facts?.kind === 'Apartment building' || kind === 'Address' || (!kind && !!streetLine && target.name === streetLine))
+  // A confirmed property at an address takes the title; the street address goes underneath.
+  const showName = property?.name ?? target.name
+  const sat = satelliteFor(country, target.coords)
+
+  const modes: MediaMode[] = [...(photo ? ['photo' as const] : []), 'map', 'satellite', ...(street ? ['street' as const] : [])]
+  const mode: MediaMode = picked && modes.includes(picked) ? picked : modes[0]
 
   return (
     <article className="place-card details-card" aria-busy={loading} aria-labelledby="details-title">
       {back && <div className="details-back">{back}</div>}
       <div className="details-media">
-        {loading ? (
+        {loading && mode !== 'satellite' ? (
           <div className="details-photo skeleton" role="status" aria-label="Loading place details" />
-        ) : photo ? (
+        ) : mode === 'photo' && photo ? (
           <figure className="details-figure">
             <img key={photo.src} className="details-photo" src={photo.src} alt={`Photo of ${showName}`} referrerPolicy="no-referrer"
               onError={() => setFailedSrc(photo.src)} />
-            <figcaption className="photo-credit">
+            <figcaption className="media-credit on-photo">
               Photo: <a href={photo.page} target="_blank" rel="noreferrer">{photo.author}</a>
               {photo.license && <> · {photo.licenseUrl ? <a href={photo.licenseUrl} target="_blank" rel="noreferrer">{photo.license}</a> : photo.license}</>}
               {' '}· Wikimedia Commons
             </figcaption>
           </figure>
+        ) : mode === 'street' && street ? (
+          <figure className="details-figure">
+            <img key={street.src} className="details-photo" src={street.src} alt={`Street-level photo about ${Math.round(street.meters)} m from ${showName}`} referrerPolicy="no-referrer"
+              onError={() => setFailedSrc(street.src)} />
+            <span className="media-badge">Street-level · {Math.round(street.meters)} m away{street.taken ? ` · ${street.taken.slice(0, 4)}` : ''}</span>
+            <figcaption className="media-credit on-photo">
+              Photo: <a href={street.page} target="_blank" rel="noreferrer">{street.author}</a>
+              {street.license && <> · {street.licenseUrl ? <a href={street.licenseUrl} target="_blank" rel="noreferrer">{street.license}</a> : street.license}</>}
+              {' '}· Panoramax
+            </figcaption>
+          </figure>
         ) : (
           <div className="details-nophoto">
-            <MiniMap at={target.coords} look={mapLook} />
-            <span className="nophoto-badge">No photo available</span>
+            {mode === 'satellite'
+              ? <MiniMap key="sat" at={target.coords} look={mapLook} satellite={sat} />
+              : <MiniMap key="map" at={target.coords} look={mapLook} />}
+            {mode === 'map' && !photo && <span className="media-badge">No photo yet</span>}
+            {mode === 'satellite' && <span className="media-badge">{sat.label}{sat.detail === 'low' ? ' · low detail' : ''}</span>}
+            <span className="media-credit on-map">
+              {mode === 'satellite'
+                ? <a href={sat.creditUrl} target="_blank" rel="noreferrer">{sat.credit}</a>
+                : <><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap</a> · <a href="https://openmaptiles.org/" target="_blank" rel="noreferrer">© OpenMapTiles</a> · <a href="https://openfreemap.org/" target="_blank" rel="noreferrer">OpenFreeMap</a></>}
+            </span>
           </div>
         )}
         {onClose && <button type="button" className="pin-close" aria-label="Clear the selected place" onClick={onClose}>✕</button>}
       </div>
+      <div className="media-modes" role="group" aria-label="Picture of this place">
+        {modes.map((m) => (
+          <button key={m} type="button" aria-pressed={m === mode} className={m === mode ? 'active' : ''} onClick={() => setPicked(m)}>{MODE_LABEL[m]}</button>
+        ))}
+      </div>
 
-      <div className="details-body">
+      <div className="details-head">
         <span className="selected-kicker">{kicker}</span>
-        <h2 id="details-title">{target.icon ? <span aria-hidden="true">{target.icon} </span> : null}{showName}</h2>
+        <h2 id="details-title">{target.icon && !property ? <span aria-hidden="true">{target.icon} </span> : null}{showName}</h2>
         {kind && <span className="details-kind">{kind}</span>}
 
         <div className="details-address">
-          {street && street !== showName && <p>{street}</p>}
+          {property && <p>{target.name}</p>}
+          {streetLine && streetLine !== showName && streetLine !== target.name && <p>{streetLine}</p>}
           {area && <p>{area}</p>}
           {oneLine && <p>{oneLine}</p>}
-          {!street && !area && !oneLine && !loading && <p className="muted small">No street address listed</p>}
+          {!streetLine && !area && !oneLine && !loading && <p className="muted small">No street address listed</p>}
           {postcode && showName !== postcode && (
-            <p className="postal-line"><span aria-hidden="true">📮 </span>{postalCodeName(country)} <strong>{postcode}</strong></p>
+            <p className="postal-line"><span aria-hidden="true">📮 </span>{postalCodeName(country)} <strong>{postcode}</strong>
+              {facts?.postcodeCheck && <span className="muted small"> · checked with US Census address ranges</span>}
+            </p>
+          )}
+          {facts?.postcodeCheck?.guessed && (
+            <p className="muted small zip-note">Search data guessed {facts.postcodeCheck.guessed}{facts.postcodeCheck.guessedTown ? ` (a ${facts.postcodeCheck.guessedTown} ZIP code)` : ''}; the Census range for this house number says {facts.postcodeCheck.postcode}.</p>
           )}
         </div>
+
+      </div>
+      {/* Its own row in the card (not inside the head), so on phones it can stay pinned to the bottom of the sheet. */}
+      <div className="actions details-actions">
+        <button type="button" className="primary" onClick={onDirections}>Directions</button>
+        {save}
+      </div>
+
+      <div className="details-body">
+        {property && (
+          <p className="small property-line">
+            <span aria-hidden="true">✔ </span>Confirmed in OpenStreetMap: {HOW[property.how] ?? property.how}.{' '}
+            <a href={`https://www.openstreetmap.org/${property.osm}`} target="_blank" rel="noreferrer">See the map record</a>
+          </p>
+        )}
+        {!loading && isAddress && ((facts.buildings ?? 0) > 1 || (facts.units ?? 0) > 2) && (
+          <p className="small muted">
+            {(facts.buildings ?? 0) > 1 ? `${facts.buildings} buildings share this address` : 'One building at this address'}
+            {(facts.units ?? 0) > 2 ? ` · ${facts.units} units listed` : ''}. No property name is mapped here yet.
+          </p>
+        )}
 
         {loading ? (
           <div className="details-lines" aria-hidden="true"><span className="skeleton line" /><span className="skeleton line short" /></div>
@@ -105,7 +173,7 @@ export function PlaceDetails({ target, facts, mapLook, now, kicker = 'Selected p
             </span>
           </p>
         ) : isAddress ? (
-          <p className="muted small">No public place information is listed for this address.</p>
+          <p className="muted small">No public place information is listed for this address. Nearby places are under Related places.</p>
         ) : null}
 
         <dl className="details-facts">
@@ -141,12 +209,11 @@ export function PlaceDetails({ target, facts, mapLook, now, kicker = 'Selected p
           </div>
         </dl>
 
-        <div className="actions">
-          <button type="button" className="primary" onClick={onDirections}>Directions</button>
-          <button type="button" className="secondary" onClick={onShowOnMap}>Show on map</button>
-          {save}
-        </div>
+        <button type="button" className="secondary show-on-map" onClick={onShowOnMap}>Show on map</button>
         {facts?.partial && <p className="muted small">Some details couldn't be loaded right now.</p>}
+        {!loading && !street && (
+          <a className="small" href={mapillaryLink(target.coords)} target="_blank" rel="noreferrer">Look for street-level photos on Mapillary ↗</a>
+        )}
         <p className="muted small details-coords">{target.coords[1].toFixed(5)}, {target.coords[0].toFixed(5)}</p>
         {footer}
       </div>
@@ -155,7 +222,7 @@ export function PlaceDetails({ target, facts, mapLook, now, kicker = 'Selected p
 }
 
 /** A small, still map centered on the pin, for places without a confirmed photo. */
-function MiniMap({ at, look }: { at: LngLat; look: MapStyleId }) {
+function MiniMap({ at, look, satellite }: { at: LngLat; look: MapStyleId; satellite?: SatelliteSource }) {
   const box = useRef<HTMLDivElement>(null)
   const map = useRef<maplibregl.Map | null>(null)
   const marker = useRef<maplibregl.Marker | null>(null)
@@ -164,12 +231,15 @@ function MiniMap({ at, look }: { at: LngLat; look: MapStyleId }) {
 
   useEffect(() => {
     let gone = false
-    loadBaseStyle(look).then((style) => {
+    const styleP: Promise<maplibregl.StyleSpecification | string> = satellite ? Promise.resolve(satelliteStyle(satellite)) : loadBaseStyle(look)
+    styleP.then((style) => {
       if (gone || !box.current) return
       try {
+        // The card shows its own credit line under the preview, so MapLibre's box can't cover the
+        // badge or the close button (it used to inherit the big map's offsets).
         const m = new maplibregl.Map({
-          container: box.current, style, center: atRef.current, zoom: 16, interactive: false,
-          attributionControl: { compact: true },
+          container: box.current, style, center: atRef.current, zoom: satellite?.zoom ?? 16, interactive: false,
+          attributionControl: false,
         })
         const el = document.createElement('div')
         el.className = 'mini-pin'
@@ -182,7 +252,7 @@ function MiniMap({ at, look }: { at: LngLat; look: MapStyleId }) {
       }
     })
     return () => { gone = true; map.current?.remove(); map.current = null; marker.current = null }
-  }, [look])
+  }, [look, satellite])
 
   const [lng, lat] = at
   useEffect(() => {
