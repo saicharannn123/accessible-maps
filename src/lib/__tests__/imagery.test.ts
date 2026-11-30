@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { censusPostcode, matchAddress, parsePanoramax, satelliteFor, type OsmElement } from '../imagery'
+import { censusPostcode, matchAddress, parseCommonsNearby, parseMapillary, parsePanoramax, satelliteFor, type OsmElement } from '../imagery'
 import mill from './fixtures/mill-road-276.json'
 
 // OSM map data around 276 Mill Road, Chelmsford MA (two apartment buildings, no name mapped).
@@ -85,5 +85,42 @@ describe('satelliteFor', () => {
     expect(satelliteFor(undefined, AT).id).toBe('usgs')
     expect(satelliteFor('FR', [2.35, 48.85]).id).toBe('eox')
     expect(satelliteFor(undefined, [77.2, 28.6]).id).toBe('eox')
+  })
+})
+
+describe('parseCommonsNearby', () => {
+  const at: [number, number] = [-71.3499, 42.5998]
+  const page = (title: string, lat: number, lon: number, url = 'https://upload.wikimedia.org/x/720px-a.jpg') => ({
+    title, coordinates: [{ lat, lon }],
+    imageinfo: [{ thumburl: url, descriptionurl: `https://commons.wikimedia.org/wiki/${encodeURIComponent(title)}`,
+      extmetadata: { Artist: { value: '<a href="//x">Jane</a>' }, LicenseShortName: { value: 'CC BY-SA 4.0' } } }],
+  })
+  it('takes the closest real photo and labels it with its distance and credit', () => {
+    const p = parseCommonsNearby({ query: { pages: {
+      1: page('File:Town Common, Chelmsford MA.jpg', 42.6000, -71.3499),
+      2: page('File:Chelmsford town map 1890.jpg', 42.5998, -71.3499),
+      3: page('File:Chelmsford logo.svg', 42.5998, -71.3499),
+      4: page('File:Far away.jpg', 42.61, -71.3499),
+    } } }, at)
+    expect(p).toMatchObject({ title: 'Town Common, Chelmsford MA', author: 'Jane', license: 'CC BY-SA 4.0' })
+    expect(Math.round(p!.meters)).toBe(22)
+  })
+  it('gives nothing when no photo is close enough or links are unsafe', () => {
+    expect(parseCommonsNearby({ query: { pages: { 1: page('File:Far.jpg', 42.61, -71.3499) } } }, at)).toBeUndefined()
+    expect(parseCommonsNearby({ query: { pages: { 1: page('File:Bad.jpg', 42.5998, -71.3499, 'javascript:alert(1)') } } }, at)).toBeUndefined()
+    expect(parseCommonsNearby({}, at)).toBeUndefined()
+  })
+})
+
+describe('parseMapillary', () => {
+  const at: [number, number] = [-71.318, 42.5866]
+  it('takes the nearest picture with its contributor and the CC BY-SA license', () => {
+    const p = parseMapillary({ data: [
+      { id: '111', thumb_1024_url: 'https://scontent.example/a.jpg', computed_geometry: { coordinates: [-71.3185, 42.5866] }, creator: { username: 'far' } },
+      { id: '222', thumb_1024_url: 'https://scontent.example/b.jpg', computed_geometry: { coordinates: [-71.3181, 42.5866] }, captured_at: 1690000000000, creator: { username: 'near' } },
+      { id: 'x;y', thumb_1024_url: 'https://scontent.example/c.jpg', computed_geometry: { coordinates: [-71.318, 42.5866] } },
+    ] }, at)
+    expect(p).toMatchObject({ author: 'near', license: 'CC BY-SA 4.0', source: 'Mapillary', taken: '2023-07-22' })
+    expect(p!.page).toContain('pKey=222')
   })
 })

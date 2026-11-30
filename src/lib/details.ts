@@ -1,7 +1,7 @@
 import { OSM_API_URL } from '../config'
 import { cityStatePostal, cleanPostcode } from './address'
 import { fetchWithTimeout, type NearbyPlace, type Wheelchair } from './places'
-import { checkUsPostcode, matchAddress, osmAround, streetPhoto, type AddressProperty, type PostcodeCheck, type StreetPhoto } from './imagery'
+import { checkUsPostcode, matchAddress, nearbyPhoto, osmAround, streetPhoto, type AddressProperty, type NearbyPhoto, type PostcodeCheck, type StreetPhoto } from './imagery'
 import { safeWebUrl } from './safeUrl'
 import type { LngLat, Place } from './types'
 
@@ -78,6 +78,8 @@ export interface PlaceFacts {
   postcodeCheck?: PostcodeCheck
   /** Nearest open street-level photo (Panoramax), when there is one. */
   streetPhoto?: StreetPhoto
+  /** A photo taken near the spot (not confirmed as the place), when the place has none of its own. */
+  nearbyPhoto?: NearbyPhoto
   /** Some source didn't answer, so the card may be missing something. */
   partial?: boolean
 }
@@ -314,12 +316,14 @@ export async function loadDetails(t: DetailTarget, signal?: AbortSignal): Promis
   const enwiki = entity?.sitelinks?.enwiki?.title ?? (/^en:/.test(info.wikipedia ?? '') ? info.wikipedia.slice(3) : undefined)
   const town = tags['addr:city'] ?? t.area?.split(',')[0]?.trim()
   const checkZip = country === 'US' && isAddress && !own['addr:postcode'] && !!streetName
-  const [photo, wiki, street, zip] = await Promise.all([
+  const [photo, wiki, street, zip, near] = await Promise.all([
     file ? soft(commonsPhoto(file, signal)) : undefined,
     enwiki ? soft(wikipediaSummary(enwiki, signal)) : undefined,
     // Optional extras: a missing answer here doesn't make the card "partial".
     streetPhoto(t.coords, signal).catch(() => { aborted(signal); return undefined }),
     checkZip ? checkUsPostcode({ housenumber: housenumber!, street: streetName, town, guessed: t.postcode }, signal).catch(() => { aborted(signal); return undefined }) : undefined,
+    // Only needed when the place has no photo of its own.
+    file ? undefined : nearbyPhoto(t.coords, signal).catch(() => { aborted(signal); return undefined }),
   ])
   aborted(signal)
 
@@ -360,6 +364,7 @@ export async function loadDetails(t: DetailTarget, signal?: AbortSignal): Promis
     units: units || undefined,
     postcodeCheck: zip,
     streetPhoto: street,
+    nearbyPhoto: photo ? undefined : near,
     partial,
   }
   if (!partial) cache.set(t.key, facts)
