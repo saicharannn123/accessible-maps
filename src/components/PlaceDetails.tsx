@@ -37,8 +37,8 @@ interface Props {
 
 const host = (url: string) => { try { return new URL(url).hostname.replace(/^www\./, '') } catch { return url } }
 
-type MediaMode = 'photo' | 'map' | 'satellite' | 'street'
-const MODE_LABEL: Record<MediaMode, string> = { photo: 'Photo', map: 'Map', satellite: 'Satellite', street: 'Street-level' }
+type MediaMode = 'photo' | 'street' | 'nearby' | 'map' | 'satellite'
+const MODE_LABEL: Record<MediaMode, string> = { photo: 'Photo', street: 'Street-level', nearby: 'Nearby photo', map: 'Map', satellite: 'Satellite' }
 const HOW: Record<string, string> = {
   'same address': 'listed at this address',
   'inside the building': 'inside this building',
@@ -48,10 +48,13 @@ const HOW: Record<string, string> = {
 /** The details card for one selected place: imagery (photo, map, satellite, street-level), overview, details and actions. */
 export function PlaceDetails({ target, facts, mapLook, now, kicker = 'Selected place', back, onClose, onDirections, onShowOnMap, save, footer }: Props) {
   const loading = facts == null
-  const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  const [failed, setFailed] = useState<string[]>([])
+  const ok = <T extends { src: string }>(p: T | undefined) => (p && !failed.includes(p.src) ? p : undefined)
+  const setFailedSrc = (src: string) => setFailed((f) => [...f, src])
   const [picked, setPicked] = useState<MediaMode | null>(null)
-  const photo = facts?.photo && facts.photo.src !== failedSrc ? facts.photo : undefined
-  const street = facts?.streetPhoto && facts.streetPhoto.src !== failedSrc ? facts.streetPhoto : undefined
+  const photo = ok(facts?.photo)
+  const street = ok(facts?.streetPhoto)
+  const near = ok(facts?.nearbyPhoto)
   const property = facts?.property
   const kind = property?.kind ?? facts?.kind ?? target.kind
   const streetLine = facts?.street ?? target.street
@@ -69,7 +72,8 @@ export function PlaceDetails({ target, facts, mapLook, now, kicker = 'Selected p
   const showName = property?.name ?? target.name
   const sat = satelliteFor(country, target.coords)
 
-  const modes: MediaMode[] = [...(photo ? ['photo' as const] : []), 'map', 'satellite', ...(street ? ['street' as const] : [])]
+  // The best picture first: the place's own photo, then street-level, then a photo taken nearby, then the map.
+  const modes: MediaMode[] = [...(photo ? ['photo' as const] : []), ...(street ? ['street' as const] : []), ...(near ? ['nearby' as const] : []), 'map', 'satellite']
   const mode: MediaMode = picked && modes.includes(picked) ? picked : modes[0]
 
   return (
@@ -96,7 +100,18 @@ export function PlaceDetails({ target, facts, mapLook, now, kicker = 'Selected p
             <figcaption className="media-credit on-photo">
               Photo: <a href={street.page} target="_blank" rel="noreferrer">{street.author}</a>
               {street.license && <> · {street.licenseUrl ? <a href={street.licenseUrl} target="_blank" rel="noreferrer">{street.license}</a> : street.license}</>}
-              {' '}· Panoramax
+              {' '}· {street.source ?? 'Panoramax'}
+            </figcaption>
+          </figure>
+        ) : mode === 'nearby' && near ? (
+          <figure className="details-figure">
+            <img key={near.src} className="details-photo" src={near.src} alt={`Photo taken about ${Math.round(near.meters)} m from ${showName}: ${near.title}`} referrerPolicy="no-referrer"
+              onError={() => setFailedSrc(near.src)} />
+            <span className="media-badge">Nearby photo · {Math.round(near.meters)} m away</span>
+            <figcaption className="media-credit on-photo">
+              <a href={near.page} target="_blank" rel="noreferrer">{near.title}</a> by {near.author}
+              {near.license && <> · {near.licenseUrl ? <a href={near.licenseUrl} target="_blank" rel="noreferrer">{near.license}</a> : near.license}</>}
+              {' '}· Wikimedia Commons
             </figcaption>
           </figure>
         ) : (
@@ -104,7 +119,7 @@ export function PlaceDetails({ target, facts, mapLook, now, kicker = 'Selected p
             {mode === 'satellite'
               ? <MiniMap key="sat" at={target.coords} look={mapLook} satellite={sat} />
               : <MiniMap key="map" at={target.coords} look={mapLook} />}
-            {mode === 'map' && !photo && <span className="media-badge">No photo yet</span>}
+            {mode === 'map' && !photo && !street && !near && <span className="media-badge">No photo yet</span>}
             {mode === 'satellite' && <span className="media-badge">{sat.label}{sat.detail === 'low' ? ' · low detail' : ''}</span>}
             <span className="media-credit on-map">
               {mode === 'satellite'

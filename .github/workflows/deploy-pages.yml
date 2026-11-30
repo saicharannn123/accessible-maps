@@ -41,6 +41,8 @@ jobs:
       - run: npm run build
         env:
           VITE_MAP_DATA_URL: ${{ steps.world.outputs.url }}
+          # Optional: a Mapillary client token (public, read-only) stored as a repository variable.
+          VITE_MAPILLARY_TOKEN: ${{ vars.MAPILLARY_CLIENT_TOKEN }}
       # Our own map tiles (built by build-map-data.yml) ride along with the site when they exist.
       - name: Add BM Locator map data
         env:
