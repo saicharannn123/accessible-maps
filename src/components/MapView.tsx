@@ -97,7 +97,8 @@ interface Props {
   /** Units for the scale bar. */
   units: 'km' | 'mi'
   /** Points the camera should frame, e.g. a list of nearby results. */
-  fitTo: { points: LngLat[]; key: number } | null
+  /** `panelHidden`: the side panel / sheet is put away, so only the dock and top bar need room. */
+  fitTo: { points: LngLat[]; key: number; panelHidden?: boolean } | null
   onPlaceClick: (id: string) => void
   onMapClick: (p: LngLat) => void
   /** Right-click, or a long press on touch screens: show the "directions to here" menu. */
@@ -143,12 +144,12 @@ const LAYER_GROUPS: Record<keyof Layers, string[]> = {
 }
 
 /** Keep the route clear of the side panel (desktop) or bottom sheet (phone). */
-function routePadding() {
+function routePadding(panelHidden = false) {
   // Phones: the sheet and the dock cover the bottom. Wider screens: the panel sits on the right.
   if (window.innerWidth <= 720) {
-    return { top: 110, bottom: Math.round(window.innerHeight * 0.62) + 90, left: 40, right: 40 }
+    return { top: 110, bottom: panelHidden ? 130 : Math.round(window.innerHeight * 0.62) + 90, left: 40, right: 40 }
   }
-  return { top: 90, bottom: 110, left: 80, right: 440 }
+  return { top: 90, bottom: 110, left: 80, right: panelHidden ? 80 : 440 }
 }
 
 /** How long the marker takes to glide from one GPS fix to the next (phones report about once a second). */
@@ -859,7 +860,7 @@ export function MapView(props: Props) {
       return
     }
     const [w, s, e, n] = bboxOf(fitTo.points, 0)
-    const cam = map.cameraForBounds([[w, s], [e, n]], { padding: routePadding(), maxZoom: 17 })
+    const cam = map.cameraForBounds([[w, s], [e, n]], { padding: routePadding(fitTo.panelHidden), maxZoom: 17 })
     if (cam) map.easeTo({ center: cam.center, zoom: cam.zoom, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 } })
   }, [fitTo, ready])
 
