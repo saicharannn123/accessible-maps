@@ -104,7 +104,7 @@ export default function App() {
     const id = window.setInterval(() => setNow(new Date()), 60_000)
     return () => window.clearInterval(id)
   }, [])
-  const [fitTo, setFitTo] = useState<{ points: LngLat[]; key: number } | null>(null)
+  const [fitTo, setFitTo] = useState<{ points: LngLat[]; key: number; panelHidden?: boolean } | null>(null)
   const nearbyCtrl = useRef<AbortController | null>(null)
   const panelScroll = useRef<HTMLDivElement>(null)
   // Where the map was after the app last moved it; "Search this area" shows once you pan away from it.
@@ -166,6 +166,11 @@ export default function App() {
   // A place's card opens the sheet halfway on phones, so the selected pin stays visible above it.
   const showCard = useCallback(() => setSheet((s) => (window.innerWidth <= 720 ? 'half' : s === 'peek' ? 'half' : s)), [])
   const panelRef = useRef<HTMLElement>(null)
+  // The × on "Plan your trip" puts the whole panel away so the map and route are free to look at.
+  // The trip itself (start, destination, stops, travel mode) stays; tapping Go brings it back.
+  const [plannerClosed, setPlannerClosed] = useState(false)
+  const plannerClosedRef = useRef(false)
+  useEffect(() => { plannerClosedRef.current = plannerClosed })
   useSheetDrag(panelRef, panelScroll, sheet, setSheet)
   const viewCtrl = useRef<AbortController | null>(null)
   const [signals, setSignals] = useState<Signal[]>([])
@@ -487,6 +492,8 @@ export default function App() {
       setSheetOpen(true)
       return
     }
+    // With the trip planner closed, a tap is just looking at the map: it must not move the destination.
+    if (!pick && tab === 'route' && plannerClosedRef.current) return
     if (pick === 'from' || pick === 'to' || pick?.startsWith('stop-')) dropPin(pick as 'from' | 'to' | `stop-${number}`, c)
     else if (pick === 'report' || tab === 'report') setDraft((d) => ({ ...d, coords: c }))
     else if (tab === 'route') {
@@ -852,6 +859,13 @@ export default function App() {
 
   const routeStops = useMemo(() => stops.flatMap((st) => (st.place ? [st.place.coords] : [])), [stops])
   const mode = settings.travelMode
+  const closePlanner = () => {
+    setPlannerClosed(true); setPick(null)
+    // Show the whole route (or the pins chosen so far) on the freed-up map.
+    const pts: LngLat[] = route ? route.geometry : [fromPlace?.coords, ...routeStops, to?.coords].filter((c): c is LngLat => c != null)
+    if (pts.length) { setFollow(false); setFitTo({ points: pts, key: Date.now(), panelHidden: true }) }
+  }
+
   const arrival = route ? new Date(now.getTime() + route.durationSeconds * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : null
 
   return (
@@ -879,7 +893,7 @@ export default function App() {
         roadReports={rr.reports}
         activeRoadReportId={rrActive}
         onRoadReportClick={(id) => { setRrActive(id); setMapMenu(null) }}
-        pickMode={pick != null || tab === 'route' || tab === 'report'}
+        pickMode={pick != null || (tab === 'route' && !plannerClosed) || tab === 'report'}
         places={tab === 'nearby' ? shownPlaces : selected ? [selected] : []}
         selectedPlaceId={selectedId}
         myLocation={myLocation}
@@ -1041,7 +1055,7 @@ export default function App() {
       <nav className="dock" role="tablist" aria-label="Sections">
         {(['nearby', 'route', 'maps', 'report', 'settings'] as const).map((t) => (
           <button key={t} type="button" role="tab" aria-selected={tab === t} className={tab === t ? 'active' : ''} onClick={() => {
-            setTab(t); setPick(null); setSheetOpen(true); setRrActive(null)
+            setTab(t); setPick(null); setSheetOpen(true); setRrActive(null); setPlannerClosed(false)
             if (t === 'report') rr.refresh()
             if (t !== 'route') setNavOn(false)
             // Directions start from where you are, so ask for location as soon as they're opened.
@@ -1091,7 +1105,13 @@ export default function App() {
         </div>
       )}
 
-      <aside ref={panelRef} className={`panel ${sheetOpen ? 'open' : 'closed'} sheet-${sheet}${detailTarget ? ' has-card' : ''}`}>
+      <aside ref={panelRef} className={`panel ${sheetOpen ? 'open' : 'closed'} sheet-${sheet}${detailTarget ? ' has-card' : ''}${tab === 'route' ? ' has-close' : ''}`}
+        hidden={tab === 'route' && plannerClosed}>
+        {tab === 'route' && (
+          <button type="button" className="panel-close" aria-label="Close trip planner" title="Close trip planner" onClick={closePlanner}>
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" /></svg>
+          </button>
+        )}
         <button type="button" className="sheet-handle" onClick={() => setSheet((s) => (s === 'peek' ? 'half' : s === 'half' ? 'full' : 'peek'))}
           aria-label={sheet === 'peek' ? 'Show panel' : sheet === 'half' ? 'Expand panel' : 'Hide panel'} />
         <div className="panel-scroll" ref={panelScroll}>
