@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { smoothFix, STALE_AFTER_S, type SmoothedLocation } from './locationFilter'
 import type { LocationFix } from './speed'
 import type { LngLat } from './types'
 
@@ -15,9 +16,12 @@ export type LocationStatus = 'checking' | 'prompt' | 'asking' | 'live' | 'denied
 
 export interface LiveLocation {
   status: LocationStatus
+  /** Where to draw you: the steadied position (see locationFilter.ts), not the latest raw reading. */
   position: LngLat | null
-  /** Accuracy radius in meters. */
+  /** Honest accuracy radius in meters for that position. */
   accuracy: number | null
+  /** True when no new reading has arrived for a while (the dot shows where you were). */
+  stale: boolean
   /** The latest raw reading, with speed, heading and when it was taken (null until the first). */
   fix: LocationFix | null
   /** Ask the browser for location and start following it. Call from a click. */
@@ -39,22 +43,24 @@ function simulatedPosition(): LngLat | null {
   return Math.abs(lat) <= 90 && Math.abs(lng) <= 180 ? [lng, lat] : null
 }
 
-const WATCH_OPTIONS: PositionOptions = { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
+// maximumAge 0: never accept a cached reading, which can be minutes old and far from you.
+const WATCH_OPTIONS: PositionOptions = { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 }
 
 export function useLiveLocation(): LiveLocation {
   const [simulated] = useState(simulatedPosition)
   const real = useRealLocation(simulated == null)
-  if (simulated) return { status: 'live', position: simulated, accuracy: 20, fix: null, start: () => {}, dismiss: () => {} }
+  if (simulated) return { status: 'live', position: simulated, accuracy: 20, stale: false, fix: null, start: () => {}, dismiss: () => {} }
   return real
 }
 
 function useRealLocation(enabled: boolean): LiveLocation {
   const supported = typeof navigator !== 'undefined' && 'geolocation' in navigator && window.isSecureContext
   const [status, setStatus] = useState<LocationStatus>(supported ? 'checking' : 'unsupported')
-  const [position, setPosition] = useState<LngLat | null>(null)
-  const [accuracy, setAccuracy] = useState<number | null>(null)
+  const [smoothed, setSmoothed] = useState<SmoothedLocation | null>(null)
   const [fix, setFix] = useState<LocationFix | null>(null)
+  const [stale, setStale] = useState(false)
   const watchId = useRef<number | null>(null)
+  const lastArrived = useRef(0)
 
   const start = useCallback(() => {
     if (!supported) { setStatus('unsupported'); return }
@@ -62,12 +68,18 @@ function useRealLocation(enabled: boolean): LiveLocation {
     setStatus((s) => (s === 'live' ? s : 'asking'))
     watchId.current = navigator.geolocation.watchPosition(
       (pos) => {
-        setPosition([pos.coords.longitude, pos.coords.latitude])
-        setAccuracy(pos.coords.accuracy)
         const c = pos.coords
+        if (!Number.isFinite(c.latitude) || !Number.isFinite(c.longitude)) return
         // A reading stamped in the future (clock skew) counts from when it arrived.
-        setFix({ lng: c.longitude, lat: c.latitude, accuracy: c.accuracy, speed: c.speed ?? null, heading: c.heading ?? null,
-          at: Math.min(pos.timestamp || Date.now(), Date.now()) })
+        const raw: LocationFix = { lng: c.longitude, lat: c.latitude, accuracy: c.accuracy,
+          // iPhone reports -1 (and Chrome NaN) when it doesn't know.
+          speed: c.speed != null && Number.isFinite(c.speed) && c.speed >= 0 ? c.speed : null,
+          heading: c.heading != null && Number.isFinite(c.heading) && c.heading >= 0 ? c.heading : null,
+          at: Math.min(pos.timestamp || Date.now(), Date.now()) }
+        lastArrived.current = Date.now()
+        setFix(raw)
+        setSmoothed((s) => smoothFix(s, raw))
+        setStale(false)
         setStatus('live')
       },
       (err) => {
@@ -83,6 +95,21 @@ function useRealLocation(enabled: boolean): LiveLocation {
       WATCH_OPTIONS,
     )
   }, [supported])
+
+  // Out-of-date check, and a restart when the page comes back to the front: phones pause
+  // location while the browser is in the background, and the watch sometimes never resumes.
+  useEffect(() => {
+    if (!enabled || status !== 'live') return
+    const check = () => setStale(Date.now() - lastArrived.current > STALE_AFTER_S * 1000)
+    const id = window.setInterval(check, 5000)
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      check()
+      if (Date.now() - lastArrived.current > 10_000) start()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => { window.clearInterval(id); document.removeEventListener('visibilitychange', onVisible) }
+  }, [enabled, status, start])
 
   const dismiss = useCallback(() => setStatus((s) => (s === 'prompt' ? 'unavailable' : s)), [])
 
@@ -118,7 +145,9 @@ function useRealLocation(enabled: boolean): LiveLocation {
     }
   }, [supported, enabled, start])
 
-  return { status, position, accuracy, fix, start, dismiss }
+  const position = smoothed?.at ?? null
+  const accuracy = smoothed ? Math.round(smoothed.accuracy) : null
+  return { status, position, accuracy, stale, fix, start, dismiss }
 }
 
 /** Plain-language steps to turn location back on, for the visitor's browser and device. */

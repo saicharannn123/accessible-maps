@@ -10,10 +10,12 @@ import { loadDetails, targetFromNearby, targetFromPlace, type DetailTarget, type
 import { anchorKey, kindFromOsmTag, kindFromText, loadRelated, spotPlace, type RelatedResult, type RelatedSpot } from './lib/related'
 import { APP_NAME, MAP_STYLES, ORS_KEY, PILOT_CITY, REPORT_LIFETIME_DAYS, type MapStyleId } from './config'
 import { browserNameView, browserWorldview, WORLDVIEWS, type WorldviewCode, type WorldviewSetting } from './lib/worldview'
-import { bboxOf, browserUnits, distanceMeters, formatDistance, formatDuration, radiusChoices, setDistanceUnits, snapRadius } from './lib/geo'
+import { bboxOf, browserUnits, distanceMeters, formatDistance, formatDuration, radiusChoices, setDistanceUnits, snapRadius, type DistanceUnits } from './lib/geo'
 import { fetchAccessData, type AccessData } from './lib/overpass'
 import { openStatus } from './lib/hours'
 import { locationHelp, useLiveLocation } from './lib/useLiveLocation'
+import { useCompass } from './lib/compass'
+import { gpsQualityOf } from './lib/locationFilter'
 import { CATEGORIES, CATEGORY_BY_ID, fetchNearby, type NearbyPlace } from './lib/places'
 import { loadReports, saveReports, timeAgo } from './lib/reports'
 import { loadSignals, SIGNAL_MIN_ZOOM, type Signal } from './lib/signals'
@@ -90,6 +92,11 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('nearby')
   const loc = useLiveLocation()
   const myLocation = loc.position
+  // Which way you face: your direction of travel while moving, otherwise the phone's compass.
+  const compass = useCompass()
+  const course = loc.fix && loc.fix.speed != null && loc.fix.speed > 1.5 && loc.fix.heading != null ? loc.fix.heading : null
+  const myHeading = course ?? compass.heading
+  const [gpsTip, setGpsTip] = useState(false)
   // Keep the map on the visitor while they move, until they pan away themselves.
   const [follow, setFollow] = useState(true)
   const [mapCenter, setMapCenter] = useState<LngLat>(PILOT_CITY.center)
@@ -199,6 +206,7 @@ export default function App() {
   }
 
   const locateMe = () => {
+    compass.request()
     setFollow(true)
     if (myLocation) fly(myLocation)
     if (loc.status !== 'live') loc.start()
@@ -898,6 +906,8 @@ export default function App() {
         selectedPlaceId={selectedId}
         myLocation={myLocation}
         myAccuracy={loc.accuracy}
+        myStale={loc.stale}
+        myHeading={myHeading}
         worldview={worldview}
         nameView={nameView}
         units={units}
@@ -913,7 +923,7 @@ export default function App() {
         } : null}
         routeProgress={nav && route ? { along: track.along, nextAlong: stepAlong[nav.nextStep] ?? track.along } : null}
         lastMile={route?.lastMile && to ? { from: route.lastMile.accessPoint, to: to.coords } : null}
-        marker={resolveMarker(settings.marker ?? 'auto', navigating, settings.travelMode)}
+        marker={resolveMarker(settings.marker ?? 'auto', navigating, settings.travelMode, myHeading != null)}
         onUserMove={() => { setFollow(false); setUserPanned(true) }}
         fitTo={fitTo}
         onPlaceClick={selectPlace}
@@ -1071,6 +1081,10 @@ export default function App() {
         <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="currentColor" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" strokeWidth="2" /></svg>
       </button>
 
+      {loc.status === 'live' && loc.accuracy != null && !navigating && (
+        <GpsChip accuracy={loc.accuracy} stale={loc.stale} units={units} open={gpsTip} onToggle={() => setGpsTip((o) => !o)} />
+      )}
+
       {tab === 'nearby' && movedAway && (
         <button type="button" className="search-area" onClick={() => searchNearby(nearby.category!, nearby.radius, mapCenter)}>
           Search this area
@@ -1099,7 +1113,7 @@ export default function App() {
             <h2 id="loc-title">Turn on your location</h2>
             <p>{APP_NAME} uses your location to show restaurants, coffee, shops and more near you, keep the map following you as you walk, and start directions from where you are.</p>
             <p className="muted small">Your location stays in your browser. It isn't saved or shared.</p>
-            <button type="button" className="primary" autoFocus onClick={loc.start}>Use my location</button>
+            <button type="button" className="primary" autoFocus onClick={() => { compass.request(); loc.start() }}>Use my location</button>
             <button type="button" className="link center" onClick={loc.dismiss}>Not now</button>
           </div>
         </div>
@@ -1599,6 +1613,51 @@ function OpenLine({ status, compact = false }: { status: ReturnType<typeof openS
       {status.detail !== 'Closed' && <> · {status.detail}</>}
     </Tag>
   )
+}
+
+/** How exact your dot is right now, next to the locate button. Tap for tips when it's rough. */
+function GpsChip({ accuracy, stale, units, open, onToggle }: { accuracy: number; stale: boolean; units: DistanceUnits; open: boolean; onToggle: () => void }) {
+  const q = gpsQualityOf(accuracy) ?? 'rough'
+  const radius = formatAccuracy(accuracy, units)
+  const label = stale ? 'Location paused' : q === 'good' ? `GPS ±${radius}` : q === 'fair' ? `±${radius}` : `Rough ±${radius}`
+  const iOS = typeof navigator !== 'undefined' && /iPhone|iPad|iPod/.test(navigator.userAgent)
+  return (
+    <div className={`gps-chip q-${stale ? 'stale' : q}`}>
+      <button type="button" onClick={onToggle} aria-expanded={open}
+        aria-label={`Location accuracy: within ${radius}${stale ? ', not updated recently' : ''}. Tap for details.`}>
+        <span className="gps-dot" aria-hidden="true" />{label}
+      </button>
+      {open && (
+        <div className="gps-tip" role="status">
+          {stale ? (
+            <p><strong>No new location for a while.</strong> The dot shows where you last were. Keep this page open in front; phones pause location for pages in the background.</p>
+          ) : q === 'good' ? (
+            <p><strong>Your location is exact to about {radius}.</strong> That's as precise as phone GPS gets; the shaded circle shows the range.</p>
+          ) : (
+            <>
+              <p><strong>Your device can only place you within about {radius}.</strong> The shaded circle shows where you could be. Your browser decides how exact this is, not the map. To make it sharper:</p>
+              <ul>
+                <li>Step outside or near a window; tall buildings and roofs block satellites.</li>
+                <li>Turn on Wi-Fi, even without joining a network; it helps phones find you indoors.</li>
+                {iOS
+                  ? <li>On iPhone, open Settings › Privacy & Security › Location Services › Safari Websites, choose "While Using the App" and turn on <strong>Precise Location</strong>.</li>
+                  : <li>Make sure "Precise location" (or "Use precise location") is on for your browser in your phone's location settings.</li>}
+                {accuracy > 1000 && <li>On a computer, location comes from Wi-Fi or your internet address, so it can be off by a kilometer or more. A phone is much more exact.</li>}
+              </ul>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function formatAccuracy(m: number, units: DistanceUnits): string {
+  if (units === 'mi') {
+    const ft = m * 3.28084
+    return ft < 1000 ? `${Math.max(10, Math.round(ft / 5) * 5)} ft` : `${(m / 1609.34).toFixed(1)} mi`
+  }
+  return m < 1000 ? `${Math.max(3, Math.round(m))} m` : `${(m / 1000).toFixed(1)} km`
 }
 
 function LocationNotice({ status, onRetry }: { status: ReturnType<typeof useLiveLocation>['status']; onRetry: () => void }) {

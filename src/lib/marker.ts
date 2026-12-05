@@ -5,7 +5,7 @@ export type MarkerStyle = 'auto' | 'dot' | 'beam' | 'arrow' | 'walker' | 'wheelc
 export type DrawnMarker = Exclude<MarkerStyle, 'auto'>
 
 export const MARKER_STYLES: { id: MarkerStyle; label: string; hint: string }[] = [
-  { id: 'auto', label: 'Automatic', hint: 'Dot while browsing, arrow while navigating' },
+  { id: 'auto', label: 'Automatic', hint: 'Dot (with a beam showing where you face) while browsing, arrow while navigating' },
   { id: 'dot', label: 'Dot', hint: 'Classic round dot' },
   { id: 'beam', label: 'Dot + beam', hint: 'Dot with a cone showing which way you face' },
   { id: 'arrow', label: 'Arrow', hint: 'Points the way you are going' },
@@ -18,10 +18,13 @@ export const MARKER_STYLES: { id: MarkerStyle; label: string; hint: string }[] =
 
 export const isMarkerStyle = (v: unknown): v is MarkerStyle => MARKER_STYLES.some((m) => m.id === v)
 
-/** What to draw right now: Automatic shows a dot, an arrow while navigating, a car or bike for those modes. */
-export function resolveMarker(style: MarkerStyle, navigating: boolean, mode: TravelMode): DrawnMarker {
+/**
+ * What to draw right now: Automatic shows a dot (with a beam once we know which way you face),
+ * an arrow while navigating, a car or bike for those modes.
+ */
+export function resolveMarker(style: MarkerStyle, navigating: boolean, mode: TravelMode, hasHeading = false): DrawnMarker {
   if (style !== 'auto') return style
-  if (!navigating) return 'dot'
+  if (!navigating) return hasHeading ? 'beam' : 'dot'
   return mode === 'car' ? 'car' : mode === 'bike' ? 'bike' : 'arrow'
 }
 
