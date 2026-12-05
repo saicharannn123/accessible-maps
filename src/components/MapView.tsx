@@ -72,6 +72,10 @@ interface Props {
   selectedPlaceId: string | null
   myLocation: LngLat | null
   myAccuracy: number | null
+  /** No new location reading for a while: the dot greys out. */
+  myStale?: boolean
+  /** Which way you face (compass, or direction of travel), in degrees; null when unknown. */
+  myHeading?: number | null
   /** Keep the camera centered on myLocation as it moves. */
   follow: boolean
   /** Turn-by-turn mode: close-up camera that points the way you're heading. */
@@ -188,7 +192,7 @@ function escapeHtml(s: string): string {
 export function MapView(props: Props) {
   const { related = [], activeRelatedId = null, onRelatedClick, dimOthers = false, markLabel = null } = props
   const { roadReports = [], activeRoadReportId = null, onRoadReportClick } = props
-  const { navView = null, routeProgress = null, lastMile = null } = props
+  const { navView = null, routeProgress = null, lastMile = null, myStale = false, myHeading = null } = props
   const { access, reports, route, from, to, stops, layers, flyTo, markPin, pickMode, signals, famous, onFamousClick, places, selectedPlaceId, myLocation, myAccuracy, follow, navigating = false, navBearing = 0, marker = 'dot', fitTo, onPlaceClick, onMapClick, onMapContext, onPinDrag, onViewChange, onUserMove, worldview, nameView, mapStyle, units, myPins, myPinFocus = null } = props
   const container = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MlMap | null>(null)
@@ -393,8 +397,11 @@ export function MapView(props: Props) {
             'circle-radius': ['interpolate', ['exponential', 2], ['zoom'],
               0, ['max', 14, ['/', ['get', 'acc'], 78271.5]],
               22, ['max', 14, ['/', ['get', 'acc'], 0.0187]]],
-            'circle-color': '#1a73e8', 'circle-opacity': 0.15,
-            'circle-stroke-color': '#1a73e8', 'circle-stroke-opacity': 0.3, 'circle-stroke-width': 1,
+            // Violet when the fix is sharp, amber when it's rough, grey when it's out of date.
+            'circle-color': ['case', ['get', 'stale'], '#6b7280', ['>', ['get', 'acc'], 50], '#d97706', '#5b3df5'],
+            'circle-opacity': ['case', ['get', 'stale'], 0.12, ['>', ['get', 'acc'], 50], 0.14, 0.13],
+            'circle-stroke-color': ['case', ['get', 'stale'], '#6b7280', ['>', ['get', 'acc'], 50], '#d97706', '#5b3df5'],
+            'circle-stroke-opacity': 0.45, 'circle-stroke-width': 1.25,
           } })
         // The position itself is an HTML marker (see below), so it can be a dot, an arrow, a walker…
 
@@ -727,22 +734,27 @@ export function MapView(props: Props) {
 
   useEffect(() => {
     if (!ready) return
-    setData('me', myLocation ? { type: 'FeatureCollection', features: [point(myLocation, { acc: myAccuracy ?? 0 })] } : empty)
-  }, [myLocation, myAccuracy, ready])
+    // While driving, the car sits on the road; a wide circle there is just noise.
+    const show = myLocation && !navigating
+    setData('me', show ? { type: 'FeatureCollection', features: [point(myLocation, { acc: myAccuracy ?? 0, stale: myStale })] } : empty)
+  }, [myLocation, myAccuracy, myStale, navigating, ready])
 
   // Which way you're heading: the route's direction while navigating, otherwise worked out from
-  // how you've moved (ignoring GPS jitter of a few meters).
+  // the compass or direction of travel, else how you've moved (ignoring wobble inside the
+  // accuracy circle, which would otherwise spin the beam while you stand still).
   const headingFrom = useRef<LngLat | null>(null)
   const [movedHeading, setMovedHeading] = useState<number | null>(null)
+  const accRef = useRef(myAccuracy)
+  useEffect(() => { accRef.current = myAccuracy }, [myAccuracy])
   useEffect(() => {
     if (!myLocation) return
     const last = headingFrom.current
     if (!last) { headingFrom.current = myLocation; return }
-    if (distanceMeters(last, myLocation) < 5) return
+    if (distanceMeters(last, myLocation) < Math.max(8, Math.min(accRef.current ?? 10, 40))) return
     headingFrom.current = myLocation
     setMovedHeading(bearingDeg(last, myLocation))
   }, [myLocation])
-  const heading = navigating ? (navView?.bearing ?? navBearing) : movedHeading
+  const heading = navigating ? (navView?.bearing ?? navBearing) : myHeading ?? movedHeading
   // While navigating, draw the car where the tracker puts it: on the road when matched.
   const markerAt = navigating && navView ? navView.at : myLocation
 
@@ -769,10 +781,11 @@ export function MapView(props: Props) {
       m.setRotationAlignment(ROTATES[marker] ? 'map' : 'viewport')
     }
     el.classList.toggle('no-heading', ROTATES[marker] && heading == null)
+    el.classList.toggle('stale', myStale && !navigating)
     glideMarker(m, markerAt, ROTATES[marker] ? heading ?? 0 : 0, glide)
   // markerAt is a fresh array each render only when the position really changes.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [markerAt?.[0], markerAt?.[1], marker, heading, ready])
+  }, [markerAt?.[0], markerAt?.[1], marker, heading, myStale, ready])
   useEffect(() => () => { meMarker.current?.remove(); cancelAnimationFrame(glide.current.raf) }, [])
 
   // Follow the visitor. The first fix jumps straight there (a long animated flight across the

@@ -67,6 +67,7 @@ button { cursor: pointer; }
   .app .map .maplibregl-ctrl-bottom-right { right: calc(var(--panel-w) + var(--gap)); bottom: calc(var(--dock-h) + var(--gap) * 2); }
   .maplibregl-ctrl-group { border-radius: 14px !important; overflow: hidden; }
   .app .locate-btn { right: calc(var(--panel-w) + var(--gap) + 10px); }
+  .app .gps-chip { right: calc(var(--panel-w) + var(--gap) + 10px); }
 }
 .sheet-handle { display: none; }
 header h1 { font-size: 1.3rem; margin: 0; }
@@ -213,6 +214,21 @@ section h2 { font-size: 1rem; margin: 8px 0 0; }
   position: absolute; right: 10px; top: 112px; z-index: 2; width: 40px; height: 40px; border-radius: 14px;
   border: 0; background: #fff; color: var(--brand); box-shadow: 0 0 0 2px rgba(0,0,0,.1); display: grid; place-items: center;
 }
+/* How exact your dot is, right under the locate button. */
+.gps-chip { position: absolute; right: 10px; top: 158px; z-index: 2; display: flex; flex-direction: column; align-items: flex-end; max-width: min(320px, calc(100vw - 20px)); }
+.gps-chip > button { display: inline-flex; align-items: center; gap: 6px; border: 0; border-radius: 999px; padding: 5px 10px;
+  background: #fff; color: #2b2350; font: 700 .74rem/1.2 inherit; font-family: inherit; box-shadow: 0 0 0 2px rgba(0,0,0,.1); cursor: pointer; white-space: nowrap; }
+.gps-dot { width: 8px; height: 8px; border-radius: 50%; background: #16a34a; flex: none; }
+.gps-chip.q-fair .gps-dot { background: #65a30d; }
+.gps-chip.q-weak .gps-dot, .gps-chip.q-rough .gps-dot { background: #d97706; }
+.gps-chip.q-weak > button, .gps-chip.q-rough > button { background: #fef3c7; color: #5b3a00; }
+.gps-chip.q-stale .gps-dot { background: #9ca3af; }
+.gps-chip.q-stale > button { color: #4b5563; }
+.gps-tip { margin-top: 6px; background: #fff; border-radius: 14px; padding: 10px 12px; font-size: .82rem; line-height: 1.4; color: #2b2350;
+  box-shadow: 0 6px 18px rgba(23,18,58,.25); }
+.gps-tip p { margin: 0 0 6px; }
+.gps-tip ul { margin: 0; padding-left: 18px; }
+.gps-tip li { margin: 3px 0; }
 .search-area {
   position: absolute; top: 70px; left: calc((100% - var(--panel-w) - var(--gap)) / 2); transform: translateX(-50%); z-index: 2;
   background: #fff; color: var(--brand); border: 0; border-radius: 999px; padding: 10px 18px; font-weight: 600; box-shadow: 0 2px 10px rgba(0,0,0,.2);
@@ -513,7 +529,7 @@ section > .search input:focus { background-color: #fff; }
   background: #fde047; color: #111; font-size: .8rem; font-weight: 800; box-shadow: 0 4px 12px rgba(23,18,58,.3); }
 .speedo.over .speedo-now { background: #dc2626; }
 .speedo.over .speedo-unit { color: #fff; }
-.app.navigating .locate-btn { display: none; }
+.app.navigating .locate-btn, .app.navigating .gps-chip { display: none; }
 /* GPS trouble or a failed reroute: a slim strip under the next-turn banner, never over the route. */
 .nav-gps { position: absolute; z-index: 5; top: calc(max(var(--gap), env(safe-area-inset-top)) + 100px); left: var(--gap); right: var(--gap);
   max-width: 560px; margin: 0 auto; padding: 8px 14px; border-radius: 14px; font-size: .85rem; font-weight: 700;
@@ -546,6 +562,9 @@ section > .search input:focus { background-color: #fff; }
   box-shadow: 0 3px 10px rgba(23,18,58,.35); }
 @keyframes me-pulse { 0% { box-shadow: 0 0 0 0 rgba(91,61,245,.45), 0 2px 6px rgba(23,18,58,.35); } 70%, 100% { box-shadow: 0 0 0 14px rgba(91,61,245,0), 0 2px 6px rgba(23,18,58,.35); } }
 @media (prefers-reduced-motion: reduce) { .me-dot { animation: none; } }
+/* No new reading for a while: grey, still dot so it doesn't look live. */
+.me-marker.stale .me-dot { background: #9ca3af; animation: none; }
+.me-marker.stale .me-beam svg { opacity: 0; }
 
 .marker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; }
 .marker-grid button { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 6px; min-height: 88px; border-radius: 16px;
