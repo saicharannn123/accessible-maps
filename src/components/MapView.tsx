@@ -23,6 +23,7 @@ import { markerHtml, ROTATES, type DrawnMarker } from '../lib/marker'
 import { bearingDeg } from '../lib/navigation'
 import { alongTable, sliceLine } from '../lib/navTracker'
 import { registerOwnTiles, withOwnTiles } from '../lib/ownTiles'
+import { withRoadFixes } from '../lib/roadStyle'
 import { attachGlobeSpin } from '../lib/globeSpin'
 import { ROAD_REPORT_TYPES, type RoadReport } from '../lib/roadReports'
 import { OCEAN_LAYER, nearestSouthernOcean, oceanFilter, withWorldLabels } from '../lib/worldLabels'
@@ -560,7 +561,7 @@ export function MapView(props: Props) {
     styleRef.current = mapStyle
     const look = mapStyle
     map.setStyle(MAP_STYLES[look].url, {
-      transformStyle: (prev, next) => carryOverAppLayers(prev, withOwnTiles(withWorldLabels(safeRestyle(look, next)))),
+      transformStyle: (prev, next) => carryOverAppLayers(prev, withOwnTiles(withWorldLabels(withRoadFixes(safeRestyle(look, next))))),
     })
     map.once('style.load', () => {
       ORIGINAL_TEXT.delete(map) // new style, new labels
@@ -1058,7 +1059,8 @@ export async function loadBaseStyle(look: MapStyleId): Promise<string | StyleSpe
     // Never let a restyle mistake blank the whole map: fall back to the plain style.
     const styled = restyle(raw)
     const style = validateStyleMin(styled).length ? raw : styled
-    return withOwnTiles(withWorldLabels(style))
+    const fixed = withRoadFixes(style)
+    return withOwnTiles(withWorldLabels(validateStyleMin(fixed).length ? style : fixed))
   } catch {
     return url // still show a map if the style can't be prepared
   }
