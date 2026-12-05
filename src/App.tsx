@@ -34,6 +34,7 @@ import { MARKER_STYLES, markerHtml, resolveMarker, type MarkerStyle } from './li
 import { reverseGeocode } from './lib/geocode'
 import { loadSettings, saveSettings } from './lib/settings'
 import { postalCodeName } from './lib/address'
+import { MapFixForm } from './components/MapFix'
 import { PROFILE_LABELS, REPORT_LABELS, TRAVEL_MODES } from './lib/types'
 import type { LngLat, MobilityProfile, Place, Report, ReportType, RouteResult, Settings, TravelMode } from './lib/types'
 
@@ -161,7 +162,9 @@ export default function App() {
   const openMap = myMaps.maps.find((m) => m.id === openMapId) ?? null
   const [draft, setDraft] = useState<{ coords: LngLat | null; type: ReportType; note: string }>({ coords: null, type: 'broken-elevator', note: '' })
   // Community road reports: which kind of report the Report tab is on, and where a new one goes.
-  const [reportKind, setReportKind] = useState<'road' | 'barrier'>('road')
+  const [reportKind, setReportKind] = useState<'road' | 'barrier' | 'map'>('road')
+  // Report → Map mistake: the spot where a road is wrong.
+  const [fixSpot, setFixSpot] = useState<LngLat | null>(null)
   const [rrWhere, setRrWhere] = useState<'here' | 'map'>('here')
   const [rrSpot, setRrSpot] = useState<LngLat | null>(null)
   const [rrActive, setRrActive] = useState<string | null>(null)
@@ -500,6 +503,7 @@ export default function App() {
       setSheetOpen(true)
       return
     }
+    if (tab === 'report' && reportKind === 'map' && !pick) { setFixSpot(c); fly(c, true); setSheetOpen(true); return }
     // With the trip planner closed, a tap is just looking at the map: it must not move the destination.
     if (!pick && tab === 'route' && plannerClosedRef.current) return
     if (pick === 'from' || pick === 'to' || pick?.startsWith('stop-')) dropPin(pick as 'from' | 'to' | `stop-${number}`, c)
@@ -897,6 +901,7 @@ export default function App() {
         onFamousClick={(f) => selectAnchor({ name: f.name, detail: f.kind, coords: f.coords, icon: f.icon, photo: f.photo, about: f.about, wiki: f.wiki, wikidata: f.id })}
         markPin={tab === 'nearby' && !selected ? searchPin?.coords ?? null
           : (tab === 'report' && reportKind === 'road') || rrSheet || pick === 'road-report' ? (rrWhere === 'map' ? rrSpot : null)
+          : tab === 'report' && reportKind === 'map' ? fixSpot
           : tab === 'report' ? draft.coords : null}
         roadReports={rr.reports}
         activeRoadReportId={rrActive}
@@ -1093,7 +1098,7 @@ export default function App() {
 
       {(pickHint || detailNotice) && tab !== 'nearby' && <div className="toast" role="status">{pickHint ?? detailNotice}</div>}
       {mapMenu && (
-        <div className="map-menu" role="menu" style={{ left: Math.min(mapMenu.x, window.innerWidth - 230), top: Math.min(mapMenu.y, window.innerHeight - 200) }}>
+        <div className="map-menu" role="menu" style={{ left: Math.min(mapMenu.x, window.innerWidth - 230), top: Math.min(mapMenu.y, window.innerHeight - 250) }}>
           <div className="map-menu-title">{mapMenu.name ?? pinnedPlace(mapMenu.at).detail}</div>
           <button type="button" role="menuitem" onClick={() => fromMenu('to')}>🚩 Directions to here</button>
           <button type="button" role="menuitem" onClick={() => fromMenu('from')}>🟢 Directions from here</button>
@@ -1102,6 +1107,9 @@ export default function App() {
             const id = savePlace({ name: mapMenu.name ?? 'Dropped pin', coords: mapMenu.at, source: 'pin' }, openMapId ?? undefined)
             setMapMenu(null); setOpenMapId(id); setTab('maps'); setSheetOpen(true)
           }}>📌 Save to My Maps</button>
+          <button type="button" role="menuitem" onClick={() => {
+            setFixSpot(mapMenu.at); setReportKind('map'); setTab('report'); setMapMenu(null); setSheetOpen(true)
+          }}>🛣️ Report a map mistake</button>
           <button type="button" role="menuitem" className="muted" onClick={() => setMapMenu(null)}>Close</button>
         </div>
       )}
@@ -1455,6 +1463,7 @@ export default function App() {
           <div className="seg report-kind" role="tablist" aria-label="What to report">
             <button type="button" role="tab" aria-selected={reportKind === 'road'} className={reportKind === 'road' ? 'active' : ''} onClick={() => setReportKind('road')}>🚗 On the road</button>
             <button type="button" role="tab" aria-selected={reportKind === 'barrier'} className={reportKind === 'barrier' ? 'active' : ''} onClick={() => setReportKind('barrier')}>♿ Sidewalk barrier</button>
+            <button type="button" role="tab" aria-selected={reportKind === 'map'} className={reportKind === 'map' ? 'active' : ''} onClick={() => setReportKind('map')}>🛣️ Map mistake</button>
           </div>
         )}
 
@@ -1477,6 +1486,10 @@ export default function App() {
               </ul>
             )}
           </section>
+        )}
+
+        {tab === 'report' && reportKind === 'map' && (
+          <MapFixForm spot={fixSpot} center={mapCenter} onUseCenter={() => setFixSpot(mapCenter)} />
         )}
 
         {tab === 'report' && reportKind === 'barrier' && (

@@ -61,6 +61,17 @@ jobs:
           echo "Downloading $url"
           curl -fL --retry 6 --retry-delay 10 --retry-all-errors -o area.osm.pbf "$url"
           ls -lh area.osm.pbf
+      # The extract's real outline. The tile file's bounds are only a rectangle, which for New
+      # Jersey takes in New York City and Philadelphia where the file has no roads; the app uses
+      # our tiles only inside this outline (src/lib/ownTiles.ts).
+      - name: Save the outline of ${{ env.AREA }}
+        run: |
+          curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors -o index-geom.json https://download.geofabrik.de/index-v1.json
+          jq -c --arg a "$AREA" '[.features[] | select(.properties.id == $a or (.properties.id | split("/") | last) == $a)][0]
+            | {type: "Feature", properties: {id: .properties.id, name: .properties.name}, geometry: .geometry}' index-geom.json > bm-locator-area.geojson
+          jq -e '.geometry.type == "Polygon" or .geometry.type == "MultiPolygon"' bm-locator-area.geojson > /dev/null \
+            || { echo "::error::No outline for $AREA in Geofabrik's index"; exit 1; }
+          ls -lh bm-locator-area.geojson
       - name: Build tiles for ${{ env.AREA }}
         run: |
           java -Xmx5g -jar planetiler.jar \
@@ -84,7 +95,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bm-locator-pmtiles
-          path: bm-locator.pmtiles
+          path: |
+            bm-locator.pmtiles
+            bm-locator-area.geojson
           retention-days: 1
           compression-level: 0
 
@@ -107,7 +120,7 @@ jobs:
           gh release view map-data >/dev/null 2>&1 || \
             gh release create map-data --title "BM Locator map data" --latest=false \
               --notes "Vector tiles built from OpenStreetMap (© OpenStreetMap contributors, ODbL) with Planetiler, OpenMapTiles schema (© OpenMapTiles). Rebuilt by the Build map data workflow."
-          gh release upload map-data bm-locator.pmtiles --clobber
+          gh release upload map-data bm-locator.pmtiles bm-locator-area.geojson --clobber
           gh release edit map-data --notes "Area: $AREA. Built $(date -u +%Y-%m-%d) from OpenStreetMap (© OpenStreetMap contributors, ODbL) with Planetiler $PLANETILER_VERSION, OpenMapTiles schema (© OpenMapTiles)."
       - name: Redeploy the site with the new tiles
         env:

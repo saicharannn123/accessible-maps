@@ -878,3 +878,7 @@ section > .search input:focus { background-color: #fff; }
   .panel.has-close .sheet-handle { z-index: 4; }
   .panel.has-close .panel-head { top: -16px; margin-top: -16px; padding-top: 12px; min-height: 44px; display: flex; align-items: center; }
 }
+
+/* Report → Map mistake: how fresh the roads are here. */
+.map-fix-age { background: #f1ecff; border-radius: 10px; padding: 8px 10px; color: #3b2f6b; }
+.map-fix-age[data-source='own'] { background: #e6f7f1; color: #135e4b; }

@@ -13,6 +13,13 @@ import { PMTiles } from 'pmtiles'
 
 export const OWN_TILES_FILE = 'tiles/bm-locator.pmtiles'
 /**
+ * The real outline of the area our file was built for (Geofabrik's extract boundary, GeoJSON),
+ * published next to it by build-map-data.yml. The file's own bounds are only a rectangle: for New
+ * Jersey that rectangle takes in New York City, Philadelphia and Wilmington, where our file has no
+ * roads, so going by the rectangle left those cities blank.
+ */
+export const OWN_TILES_AREA = 'tiles/bm-locator-area.geojson'
+/**
  * The whole-world file on our own storage (Cloudflare R2), set at build time from the
  * R2_PUBLIC_URL repo variable. The home-area file above is rebuilt daily, so it is checked first.
  */
@@ -32,6 +39,8 @@ export interface Coverage {
   bounds: [number, number, number, number]
   minZoom: number
   maxZoom: number
+  /** The outline the data really covers (GeoJSON MultiPolygon coordinates). Without it, the bounds. */
+  area?: number[][][][]
 }
 
 interface OwnArchive {
@@ -50,14 +59,68 @@ function ownArchives(): OwnArchive[] {
     const urls = [OWN_TILES_FILE, ...(WORLD_TILES_URL ? [WORLD_TILES_URL] : [])]
     archives = urls.map((u) => {
       const archive = new PMTiles(new URL(u, document.baseURI).href)
-      const coverage = archive.getHeader().then(
-        (h) => ({ bounds: [h.minLon, h.minLat, h.maxLon, h.maxLat], minZoom: h.minZoom, maxZoom: h.maxZoom }) as Coverage,
+      // The home-area file is only used where we know its outline: no outline, no own tiles there.
+      const area = u === OWN_TILES_FILE ? fetchArea(new URL(OWN_TILES_AREA, document.baseURI).href) : Promise.resolve(undefined)
+      const coverage = Promise.all([archive.getHeader(), area]).then(
+        ([h, a]) => (a === null ? null : { bounds: [h.minLon, h.minLat, h.maxLon, h.maxLat], minZoom: h.minZoom, maxZoom: h.maxZoom, area: a }) as Coverage | null,
         () => null,
       )
       return { archive, coverage }
     })
   }
   return archives
+}
+
+/** The area outline as MultiPolygon coordinates; null when it is missing or unreadable. */
+async function fetchArea(url: string): Promise<number[][][][] | null> {
+  try {
+    const res = await fetch(url)
+    if (!res.ok) return null
+    return areaFromGeoJson(await res.json())
+  } catch {
+    return null
+  }
+}
+
+/** Polygon / MultiPolygon (bare, Feature or FeatureCollection) → MultiPolygon coordinates. */
+export function areaFromGeoJson(g: unknown): number[][][][] | null {
+  const geo = g as { type?: string; geometry?: unknown; features?: { geometry?: unknown }[]; coordinates?: unknown }
+  if (geo?.type === 'FeatureCollection') return areaFromGeoJson(geo.features?.[0])
+  if (geo?.type === 'Feature') return areaFromGeoJson(geo.geometry)
+  if (geo?.type === 'Polygon' && Array.isArray(geo.coordinates)) return [geo.coordinates as number[][][]]
+  if (geo?.type === 'MultiPolygon' && Array.isArray(geo.coordinates)) return geo.coordinates as number[][][][]
+  return null
+}
+
+/** Even-odd point-in-polygon over every ring (holes included). */
+export function pointInArea(lng: number, lat: number, area: number[][][][]): boolean {
+  let inside = false
+  for (const poly of area) for (const ring of poly) {
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [xi, yi] = ring[i], [xj, yj] = ring[j]
+      if ((yi > lat) !== (yj > lat) && lng < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside
+    }
+  }
+  return inside
+}
+
+function segmentsCross(a: number[], b: number[], c: number[], d: number[]): boolean {
+  const o = (p: number[], q: number[], r: number[]) => Math.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]))
+  return o(a, b, c) * o(a, b, d) < 0 && o(c, d, a) * o(c, d, b) < 0
+}
+
+/** True when the box [w, s, e, n] lies wholly inside the outline: corners in, no border through it. */
+export function boxInArea([w, s, e, n]: [number, number, number, number], area: number[][][][]): boolean {
+  const corners = [[w, s], [e, s], [e, n], [w, n]]
+  if (!corners.every(([x, y]) => pointInArea(x, y, area))) return false
+  for (const poly of area) for (const ring of poly) {
+    for (let i = 0; i < ring.length - 1; i++) {
+      const [x, y] = ring[i]
+      if (x > w && x < e && y > s && y < n) return false
+      for (let k = 0; k < 4; k++) if (segmentsCross(ring[i], ring[i + 1], corners[k], corners[(k + 1) % 4])) return false
+    }
+  }
+  return true
 }
 
 /** The tile from the freshest of our files that fully covers it, if any. */
@@ -83,7 +146,8 @@ export function tileInside(z: number, x: number, y: number, c: Coverage | null):
   if (!c || z < c.minZoom || z > c.maxZoom) return false
   const [w, s, e, n] = tileBounds(z, x, y)
   const [cw, cs, ce, cn] = c.bounds
-  return w >= cw && e <= ce && s >= cs && n <= cn
+  if (!(w >= cw && e <= ce && s >= cs && n <= cn)) return false
+  return !c.area || boxInArea([w, s, e, n], c.area)
 }
 
 function fallbackTemplate(tileJsonUrl: string): Promise<string | null> {
@@ -134,4 +198,37 @@ export function withOwnTiles(style: StyleSpecification): StyleSpecification {
     attribution: OWN_ATTRIBUTION + (fallback && !WORLD_TILES_URL ? FALLBACK_ATTRIBUTION : ''),
   }
   return { ...style, sources: { ...style.sources, [SOURCE_ID]: own } }
+}
+
+/** OpenFreeMap's world tiles (TileJSON); the build date is in its tile URLs. */
+export const OPENFREEMAP_TILEJSON = 'https://tiles.openfreemap.org/planet'
+
+export interface RoadDataInfo {
+  /** When the OpenStreetMap data behind the roads here was taken, if known. */
+  date: Date | null
+  /** 'own': BM Locator's daily file for this area; 'openfreemap': the world tiles. */
+  source: 'own' | 'openfreemap'
+}
+
+/** "…/planet/20261122_124456_pt/{z}/{x}/{y}.pbf" → 2026-11-22T12:44:56Z. */
+export function dateFromTileUrl(url: string): Date | null {
+  const m = /\/(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_/.exec(url)
+  return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6])) : null
+}
+
+/** How fresh the road data is at a spot, and where it comes from. */
+export async function roadDataInfo([lng, lat]: [number, number]): Promise<RoadDataInfo> {
+  for (const { archive, coverage } of ownArchives()) {
+    const c = await coverage
+    if (!c) continue
+    const [w, s, e, n] = c.bounds
+    if (lng < w || lng > e || lat < s || lat > n) continue
+    if (c.area && !pointInArea(lng, lat, c.area)) continue
+    const meta = (await archive.getMetadata().catch(() => null)) as Record<string, unknown> | null
+    const t = meta?.['planetiler:osm:osmosisreplicationtime']
+    const date = typeof t === 'string' && !Number.isNaN(Date.parse(t)) ? new Date(t) : null
+    return { date, source: 'own' }
+  }
+  const template = await fallbackTemplate(OPENFREEMAP_TILEJSON)
+  return { date: template ? dateFromTileUrl(template) : null, source: 'openfreemap' }
 }
