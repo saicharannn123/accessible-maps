@@ -779,6 +779,8 @@ export default function App() {
   }) ?? null
   // The alert sits just under the next-turn banner, however tall that is.
   const navBannerRef = useRef<HTMLDivElement>(null)
+  // The road you're on now (from the route, or the map's road data when the route has no name).
+  const [currentRoad, setCurrentRoad] = useState<string | null>(null)
   const [navBannerBottom, setNavBannerBottom] = useState(0)
   useEffect(() => {
     const el = navBannerRef.current
@@ -928,6 +930,7 @@ export default function App() {
         } : null}
         routeProgress={nav && route ? { along: track.along, nextAlong: stepAlong[nav.nextStep] ?? track.along } : null}
         lastMile={route?.lastMile && to ? { from: route.lastMile.accessPoint, to: to.coords } : null}
+        onCurrentRoad={setCurrentRoad}
         marker={resolveMarker(settings.marker ?? 'auto', navigating, settings.travelMode, myHeading != null)}
         onUserMove={() => { setFollow(false); setUserPanned(true) }}
         fitTo={fitTo}
@@ -969,6 +972,9 @@ export default function App() {
           ) : (
             <><span className="nav-arrow" aria-hidden="true">◎</span><div className="nav-text"><strong>{loc.status === 'denied' ? 'Location is blocked' : !myLocation ? 'Finding your location…' : 'Finding a route…'}</strong>
               {loc.status === 'denied' && <span>Allow location for this site in your browser settings.</span>}</div></>
+          )}
+          {currentRoad && nav && !nav.arrived && (
+            <span className="nav-on"><svg aria-hidden="true" className="nav-on-icon" viewBox="0 0 16 16" width="15" height="15"><path d="M5 1 2 15M11 1l3 14" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" fill="none" /><path d="M8 2v2.5M8 7v2.5M8 12v2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg> On <strong>{currentRoad}</strong></span>
           )}
           {offRoute && routing && <span className="nav-reroute">Rerouting…</span>}
         </div>
