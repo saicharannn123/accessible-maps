@@ -20,7 +20,8 @@ import { REPORT_LABELS } from '../lib/types'
 import type { LngLat, Report, RouteResult } from '../lib/types'
 import { timeAgo } from '../lib/reports'
 import { markerHtml, ROTATES, type DrawnMarker } from '../lib/marker'
-import { bearingDeg } from '../lib/navigation'
+import { bearingDeg, stepPositions } from '../lib/navigation'
+import { roadNear, routeStretches, type TileRoad, type TileRoadLine } from '../lib/routeNames'
 import { alongTable, sliceLine } from '../lib/navTracker'
 import { registerOwnTiles, withOwnTiles } from '../lib/ownTiles'
 import { withRoadFixes } from '../lib/roadStyle'
@@ -90,6 +91,8 @@ interface Props {
   routeProgress?: { along: number; nextAlong: number } | null
   /** Destination off the road network: a dotted walking link from the route's end to the pin. */
   lastMile?: { from: LngLat; to: LngLat } | null
+  /** While navigating: the name of the road you're on now (or what kind of way it is), or null. */
+  onCurrentRoad?: (name: string | null) => void
   /** How to draw your own position. */
   marker?: DrawnMarker
   /** The visitor dragged or zoomed the map themselves. */
@@ -193,7 +196,7 @@ function escapeHtml(s: string): string {
 export function MapView(props: Props) {
   const { related = [], activeRelatedId = null, onRelatedClick, dimOthers = false, markLabel = null } = props
   const { roadReports = [], activeRoadReportId = null, onRoadReportClick } = props
-  const { navView = null, routeProgress = null, lastMile = null, myStale = false, myHeading = null } = props
+  const { navView = null, routeProgress = null, lastMile = null, myStale = false, myHeading = null, onCurrentRoad } = props
   const { access, reports, route, from, to, stops, layers, flyTo, markPin, pickMode, signals, famous, onFamousClick, places, selectedPlaceId, myLocation, myAccuracy, follow, navigating = false, navBearing = 0, marker = 'dot', fitTo, onPlaceClick, onMapClick, onMapContext, onPinDrag, onViewChange, onUserMove, worldview, nameView, mapStyle, units, myPins, myPinFocus = null } = props
   const container = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MlMap | null>(null)
@@ -272,7 +275,7 @@ export function MapView(props: Props) {
       }
 
       map.on('load', () => {
-        for (const id of ['route', 'restrooms', 'lighting', 'reports', 'obstacles', 'warnings', 'endpoints', 'signals', 'famous', 'related', 'places', 'road-reports', 'me']) {
+        for (const id of ['route', 'route-names', 'restrooms', 'lighting', 'reports', 'obstacles', 'warnings', 'endpoints', 'signals', 'famous', 'related', 'places', 'road-reports', 'me']) {
           map.addSource(id, { type: 'geojson', data: empty })
         }
         map.addLayer({ id: 'lit', type: 'line', source: 'lighting', filter: ['==', ['get', 'lit'], true],
@@ -305,6 +308,27 @@ export function MapView(props: Props) {
         map.addLayer({ id: 'route-current', type: 'line', source: 'route', filter: ['==', ['get', 'part'], 'current'],
           layout: { 'line-cap': 'round', 'line-join': 'round' },
           paint: { 'line-color': '#1565ff', 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 6, 16, 12, 19, 20] } })
+        // Road names written along the route line itself (white on the line's own dark edge
+        // color), so you can read which street each part of the trip is on without hunting for the
+        // map's small gray labels under the line.
+        map.addLayer({ id: 'route-names', type: 'symbol', source: 'route-names', minzoom: 11,
+          layout: {
+            'symbol-placement': 'line',
+            'symbol-spacing': ['interpolate', ['linear'], ['zoom'], 11, 200, 18, 320],
+            'text-field': ['get', 'name'],
+            'text-font': ['Noto Sans Bold'],
+            'text-size': ['interpolate', ['linear'], ['zoom'], 11, 10.5, 16, 13, 19, 16],
+            'text-letter-spacing': 0.03,
+            'text-max-angle': 35,
+            'text-keep-upright': true,
+            'text-padding': 4,
+          },
+          paint: {
+            'text-color': '#ffffff',
+            'text-halo-color': ['case', ['==', ['get', 'nav'], true], '#0a2a72', '#3b23b8'],
+            'text-halo-width': 2.2,
+            'text-halo-blur': 0.3,
+          } })
         map.addLayer({ id: 'obstacles', type: 'circle', source: 'obstacles',
           paint: { 'circle-radius': 4, 'circle-color': '#b45309', 'circle-stroke-color': '#fff', 'circle-stroke-width': 1 } })
         map.addLayer({ id: 'restrooms', type: 'circle', source: 'restrooms',
@@ -631,6 +655,72 @@ export function MapView(props: Props) {
     if (lastMile) feats.push(line([lastMile.from, lastMile.to], { part: 'walk' }))
     setData('route', { type: 'FeatureCollection', features: feats })
   }, [route, routeAlong, progAlong, progNext, navigating, lastMile, ready])
+
+  // Road names along the route line: the router's name for each step's road; for steps it left
+  // unnamed (parking lots, driveways, new streets), the map's own road data at that spot.
+  const stepAlong = useMemo(() => (route ? stepPositions(route) : []), [route])
+  const [tileNames, setTileNames] = useState<{ route: RouteResult | null; names: Record<number, string> }>({ route: null, names: {} })
+  const unnamedNames = tileNames.route === route ? tileNames.names : NO_NAMES
+  const stretches = useMemo(() => {
+    if (!route) return []
+    const total = routeAlong[routeAlong.length - 1] ?? 0
+    return routeStretches(route.steps, stepAlong, total, navigating && progAlong != null ? progAlong : 0)
+  }, [route, routeAlong, stepAlong, navigating, progAlong])
+  useEffect(() => {
+    if (!ready) return
+    if (!route) { setData('route-names', empty); return }
+    const feats: Feature[] = []
+    for (const s of stretches) {
+      const name = s.name || unnamedNames[s.step]
+      if (!name) continue
+      const c = sliceLine(route.geometry, routeAlong, s.from, s.to)
+      if (c.length > 1) feats.push(line(c, { name, nav: navigating }))
+    }
+    setData('route-names', { type: 'FeatureCollection', features: feats })
+  }, [route, routeAlong, stretches, unnamedNames, navigating, ready])
+  // Look the unnamed stretches up in the map's road data once their tiles have loaded.
+  useEffect(() => {
+    const map = mapRef.current
+    if (!ready || !map || !route) return
+    const lookUp = () => {
+      const missing = stretches.filter((s) => !s.name && unnamedNames[s.step] == null)
+      if (!missing.length) return
+      const found: Record<number, string> = {}
+      for (const s of missing) {
+        const mid = sliceLine(route.geometry, routeAlong, (s.from + s.to) / 2, (s.from + s.to) / 2 + 1)[0]
+        const name = mid && roadNear(mid, tileRoadsNear(map, mid), 15)
+        if (name) found[s.step] = name
+      }
+      if (Object.keys(found).length) setTileNames((t) => ({ route, names: { ...(t.route === route ? t.names : {}), ...found } }))
+    }
+    lookUp()
+    map.on('idle', lookUp)
+    return () => { map.off('idle', lookUp) }
+  }, [route, routeAlong, stretches, unnamedNames, ready])
+
+  // The road you're on right now, for the next-turn banner: the router's name for the step you're
+  // driving, otherwise what the map's road data says is under you (checked every few seconds).
+  const currentRoadRef = useRef(onCurrentRoad)
+  useEffect(() => { currentRoadRef.current = onCurrentRoad })
+  const hereLookup = useRef<{ at: LngLat; t: number; name: string | null } | null>(null)
+  const navAt = navView?.at ?? null
+  useEffect(() => {
+    const report = currentRoadRef.current
+    if (!report) return
+    if (!navigating || !route || progAlong == null) { report(null); return }
+    let k = 0
+    for (let i = 0; i < route.steps.length; i++) if ((stepAlong[i] ?? Infinity) <= progAlong + 1) k = i
+    const fromRouter = route.steps[k]?.road || unnamedNames[k]
+    if (fromRouter) { report(fromRouter); return }
+    const map = mapRef.current
+    if (!map || !navAt) { report(null); return }
+    const prev = hereLookup.current
+    if (prev && Date.now() - prev.t < 2500 && distanceMeters(prev.at, navAt) < 15) { report(prev.name); return }
+    const name = roadNear(navAt, tileRoadsNear(map, navAt), 20)
+    hereLookup.current = { at: navAt, t: Date.now(), name }
+    report(name)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [navigating, route, stepAlong, progAlong, unnamedNames, navAt?.[0], navAt?.[1]])
 
   // Trip pins: start, numbered stops and destination, each draggable to fine-tune the spot.
   const pinMarkers = useRef<maplibregl.Marker[]>([])
@@ -1006,10 +1096,37 @@ function applyNames(map: MlMap, nameView: string | null) {
   }
 }
 
+const NO_NAMES: Record<number, string> = {}
+
+/** Road lines from the base map's tiles near a spot (OpenMapTiles transportation layers). */
+function tileRoadsNear(map: MlMap, at: LngLat): TileRoadLine[] {
+  const sources = map.getStyle()?.sources ?? {}
+  const src = sources.openmaptiles ? 'openmaptiles' : Object.keys(sources).find((k) => sources[k].type === 'vector')
+  if (!src) return []
+  // About 60 m around the spot, to skip the rest of the tile quickly.
+  const dLat = 0.0006, dLng = 0.0006 / Math.max(Math.cos((at[1] * Math.PI) / 180), 0.1)
+  const out: TileRoadLine[] = []
+  for (const sourceLayer of ['transportation_name', 'transportation']) {
+    let feats: ReturnType<MlMap["querySourceFeatures"]> = []
+    try { feats = map.querySourceFeatures(src, { sourceLayer }) } catch { continue }
+    for (const f of feats) {
+      const g = f.geometry
+      const lines = g.type === 'LineString' ? [g.coordinates as LngLat[]] : g.type === 'MultiLineString' ? (g.coordinates as LngLat[][]) : []
+      const near = lines.filter((l) => l.some((c, i) => {
+        // Long segments can pass by with both ends far away, so test each segment's box.
+        const n = l[i + 1] ?? c
+        return Math.min(c[0], n[0]) - dLng <= at[0] && Math.max(c[0], n[0]) + dLng >= at[0] && Math.min(c[1], n[1]) - dLat <= at[1] && Math.max(c[1], n[1]) + dLat >= at[1]
+      }))
+      if (near.length) out.push({ props: f.properties as TileRoad, lines: near })
+    }
+  }
+  return out
+}
+
 /** Our own pin layers that are hidden while driving (see the driving-mode effect). */
 const DRIVE_HIDDEN = ['famous', 'related', 'related-halo', 'places', 'places-selected', 'restrooms', 'reports', 'obstacles', 'signals', 'me-halo']
 
-const APP_SOURCES = ['route', 'restrooms', 'lighting', 'reports', 'obstacles', 'warnings', 'endpoints', 'signals', 'famous', 'related', 'places', 'road-reports', 'me', WV_SOURCE]
+const APP_SOURCES = ['route', 'route-names', 'restrooms', 'lighting', 'reports', 'obstacles', 'warnings', 'endpoints', 'signals', 'famous', 'related', 'places', 'road-reports', 'me', WV_SOURCE]
 
 /** Keep our sources and layers when the base style changes: borders under labels, the rest on top. */
 function carryOverAppLayers(prev: StyleSpecification | undefined, next: StyleSpecification): StyleSpecification {
