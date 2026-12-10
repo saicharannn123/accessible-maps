@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { smoothFix, STALE_AFTER_S, type SmoothedLocation } from './locationFilter'
+import { smoothFix, withMotion, STALE_AFTER_S, type SmoothedLocation } from './locationFilter'
 import type { LocationFix } from './speed'
 import type { LngLat } from './types'
 
@@ -24,6 +24,8 @@ export interface LiveLocation {
   stale: boolean
   /** The latest raw reading, with speed, heading and when it was taken (null until the first). */
   fix: LocationFix | null
+  /** The latest reading with speed/direction filled in from the one before when the device sent none. */
+  course: LocationFix | null
   /** Ask the browser for location and start following it. Call from a click. */
   start: () => void
   /** Hide our "turn on location" card without asking. */
@@ -49,7 +51,7 @@ const WATCH_OPTIONS: PositionOptions = { enableHighAccuracy: true, maximumAge: 0
 export function useLiveLocation(): LiveLocation {
   const [simulated] = useState(simulatedPosition)
   const real = useRealLocation(simulated == null)
-  if (simulated) return { status: 'live', position: simulated, accuracy: 20, stale: false, fix: null, start: () => {}, dismiss: () => {} }
+  if (simulated) return { status: 'live', position: simulated, accuracy: 20, stale: false, fix: null, course: null, start: () => {}, dismiss: () => {} }
   return real
 }
 
@@ -58,9 +60,11 @@ function useRealLocation(enabled: boolean): LiveLocation {
   const [status, setStatus] = useState<LocationStatus>(supported ? 'checking' : 'unsupported')
   const [smoothed, setSmoothed] = useState<SmoothedLocation | null>(null)
   const [fix, setFix] = useState<LocationFix | null>(null)
+  const [course, setCourse] = useState<LocationFix | null>(null)
   const [stale, setStale] = useState(false)
   const watchId = useRef<number | null>(null)
   const lastArrived = useRef(0)
+  const lastRaw = useRef<LocationFix | null>(null)
 
   const start = useCallback(() => {
     if (!supported) { setStatus('unsupported'); return }
@@ -78,7 +82,11 @@ function useRealLocation(enabled: boolean): LiveLocation {
           at: Math.min(pos.timestamp || Date.now(), Date.now()) }
         lastArrived.current = Date.now()
         setFix(raw)
-        setSmoothed((s) => smoothFix(s, raw))
+        // The filter gets speed/direction worked out from the last reading when the device sends none.
+        const moving = withMotion(lastRaw.current, raw)
+        lastRaw.current = raw
+        setCourse(moving)
+        setSmoothed((s) => smoothFix(s, moving))
         setStale(false)
         setStatus('live')
       },
@@ -147,7 +155,7 @@ function useRealLocation(enabled: boolean): LiveLocation {
 
   const position = smoothed?.at ?? null
   const accuracy = smoothed ? Math.round(smoothed.accuracy) : null
-  return { status, position, accuracy, stale, fix, start, dismiss }
+  return { status, position, accuracy, stale, fix, course, start, dismiss }
 }
 
 /** Plain-language steps to turn location back on, for the visitor's browser and device. */
