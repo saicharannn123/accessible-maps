@@ -15,7 +15,8 @@ import { fetchAccessData, type AccessData } from './lib/overpass'
 import { openStatus } from './lib/hours'
 import { locationHelp, useLiveLocation } from './lib/useLiveLocation'
 import { useCompass } from './lib/compass'
-import { gpsQualityOf } from './lib/locationFilter'
+import { declination } from './lib/declination'
+import { chooseHeading, gpsQualityOf, trueHeading } from './lib/locationFilter'
 import { CATEGORIES, CATEGORY_BY_ID, fetchNearby, type NearbyPlace } from './lib/places'
 import { loadReports, saveReports, timeAgo } from './lib/reports'
 import { loadSignals, SIGNAL_MIN_ZOOM, type Signal } from './lib/signals'
@@ -93,10 +94,13 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('nearby')
   const loc = useLiveLocation()
   const myLocation = loc.position
-  // Which way you face: your direction of travel while moving, otherwise the phone's compass.
+  // Which way you face: your direction of travel at riding/driving speed, otherwise the phone's
+  // compass turned from magnetic to true north (about 12° in New Jersey), see chooseHeading.
   const compass = useCompass()
-  const course = loc.fix && loc.fix.speed != null && loc.fix.speed > 1.5 && loc.fix.heading != null ? loc.fix.heading : null
-  const myHeading = course ?? compass.heading
+  const declLat = myLocation ? Math.round(myLocation[1] * 2) / 2 : null
+  const declLng = myLocation ? Math.round(myLocation[0] * 2) / 2 : null
+  const decl = useMemo(() => (declLat == null || declLng == null ? 0 : declination(declLat, declLng)), [declLat, declLng])
+  const myHeading = chooseHeading(loc.course ?? loc.fix, trueHeading(compass.heading, decl))
   const [gpsTip, setGpsTip] = useState(false)
   // Keep the map on the visitor while they move, until they pan away themselves.
   const [follow, setFollow] = useState(true)

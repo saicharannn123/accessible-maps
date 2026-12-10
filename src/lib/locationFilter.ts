@@ -1,4 +1,6 @@
 import type { LocationFix } from './speed'
+import { distanceMeters } from './geo'
+import { bearingDeg } from './navigation'
 import type { LngLat } from './types'
 
 // Turns the stream of raw readings from the device into one steady, honest position for the
@@ -104,4 +106,44 @@ export function blendHeading(prev: number | null, next: number, weight = 0.3): n
   if (prev == null) return ((next % 360) + 360) % 360
   const turn = ((next - prev + 540) % 360) - 180
   return (((prev + turn * weight) % 360) + 360) % 360
+}
+
+/**
+ * Which way to point your beam/arrow (true degrees), or null when nobody knows yet.
+ * - Riding or driving (over ~8 km/h with a sharp fix): the GPS direction of travel. It is exact at
+ *   speed, and a phone in a cup holder or pocket faces anywhere.
+ * - Walking or standing: the compass (already turned to true north), because GPS direction at
+ *   walking pace swings around and doesn't exist while you stand still.
+ * - No compass (desktop, compass blocked): GPS direction once you are clearly moving.
+ */
+export function chooseHeading(fix: { speed: number | null; heading: number | null; accuracy: number } | null, compassTrue: number | null): number | null {
+  const course = fix && fix.heading != null && Number.isFinite(fix.heading) && fix.speed != null ? fix.heading : null
+  if (course != null && fix!.speed! >= 2.2 && fix!.accuracy <= 30) return course
+  if (compassTrue != null) return compassTrue
+  if (course != null && fix!.speed! >= 0.7) return course
+  return null
+}
+
+/** A compass reading (magnetic) turned into a true heading with the local declination. */
+export function trueHeading(magnetic: number | null, declinationDeg: number): number | null {
+  if (magnetic == null) return null
+  return ((Math.round(magnetic + declinationDeg) % 360) + 360) % 360
+}
+
+/**
+ * Some browsers (Firefox, many Android phones while walking, iPhone at low speed) send readings
+ * without speed or direction. Without them the filter can't predict ahead and the dot trails
+ * behind you, most when driving. Work them out from the previous reading when both are sharp and
+ * you clearly moved more than GPS wobble; otherwise leave them unknown.
+ */
+export function withMotion(prev: LocationFix | null, fix: LocationFix): LocationFix {
+  if (fix.speed != null && fix.heading != null) return fix
+  if (!prev || prev.accuracy > 30 || fix.accuracy > 30) return fix
+  const dt = (fix.at - prev.at) / 1000
+  if (!(dt >= 0.5 && dt <= 10)) return fix
+  const d = distanceMeters([prev.lng, prev.lat], [fix.lng, fix.lat])
+  if (d < Math.max(3, (prev.accuracy + fix.accuracy) * 0.5)) return fix
+  const speed = d / dt
+  if (speed > 110) return fix // a jump, not travel
+  return { ...fix, speed: fix.speed ?? speed, heading: fix.heading ?? bearingDeg([prev.lng, prev.lat], [fix.lng, fix.lat]) }
 }
