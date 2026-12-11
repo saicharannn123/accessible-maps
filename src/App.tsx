@@ -24,7 +24,7 @@ import { loadFamous, FAMOUS_MIN_ZOOM, FAMOUS_MAX_ZOOM, type FamousPlace } from '
 import { addHistory, loadHistory, saveHistory, type HistoryEntry, type HistoryItem } from './lib/history'
 import { planRoute } from './lib/routing'
 import { stepPositions } from './lib/navigation'
-import { alongTable as trackAlong, driveZoom, gpsQuality, initialTrack, progressOf, trackFix, type TrackFix, type TrackState } from './lib/navTracker'
+import { alongTable as trackAlong, driveZoom, leadAlong, pointAt, gpsQuality, initialTrack, progressOf, trackFix, type TrackFix, type TrackState } from './lib/navTracker'
 import { ROAD_REPORT_IDS, ROAD_REPORT_TYPES, samplePoints } from './lib/roadReports'
 import { alertsAhead, alertText, alongTable, projectOnLine, roadAt } from './lib/roadAlerts'
 import { useMotion, useRoadReports } from './lib/useRoadReports'
@@ -693,6 +693,10 @@ export default function App() {
   const tracked = navigating && route && track.route === route && track.shown
   const navBase = tracked ? progressOf(track, route, stepAlong, lineAlong) : null
   const nav = navBase ? { ...navBase, bearing: track.bearing, offRouteMeters: track.offMeters } : null
+  // Where to draw the car along the route: ahead of the last reading by the time the marker glides (leadAlong).
+  // Worked out once per reading (track changes only then): recomputing on every render moved the
+  // target a little each time and restarted the car's glide, which left it trailing behind.
+  const drawnAlong = useMemo(() => (navigating ? leadAlong(track, lineAlong[lineAlong.length - 1] ?? 0, Date.now(), 1) : track.along), [navigating, track, lineAlong])
   // Before you've moved off, show the first instruction ("Head west on Carter Avenue").
   const atStart = nav != null && track.stopped && track.along < 15 && nav.nextStep === 1 && route != null && route.steps.length > 1
   routeHeadingRef.current = navigating && track.lastFix ? (track.speed != null && track.speed > 2 ? track.bearing : (track.snapped ? track.bearing : null)) : null
@@ -926,8 +930,9 @@ export default function App() {
         follow={follow && loc.status === 'live'}
         navigating={navigating}
         navBearing={nav?.bearing ?? 0}
+        myMotion={loc.course ? { speed: loc.course.speed, heading: loc.course.heading, accuracy: loc.course.accuracy, time: loc.course.at } : null}
         navView={navigating && track.shown ? {
-          at: track.shown,
+          at: route && track.snapped ? pointAt(route.geometry, lineAlong, drawnAlong) : track.shown,
           bearing: track.bearing,
           zoom: settings.travelMode === 'car' ? driveZoom(track.speed, nav?.toNextMeters ?? null) : 17.5,
           moving: !track.stopped,
