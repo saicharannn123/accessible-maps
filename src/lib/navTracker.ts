@@ -219,3 +219,16 @@ export function driveZoom(speedMps: number | null, toTurnMeters: number | null):
   if (toTurnMeters != null && toTurnMeters < 250 && v < 22) z = Math.max(z, 17.6 - (toTurnMeters / 250) * 0.5)
   return Math.round(z * 20) / 20
 }
+
+/**
+ * How far along the route to DRAW the car: where you'll be when the marker's glide ends, not where
+ * the last reading was taken. Each reading is a moment old on arrival and the marker then glides
+ * for `glideS`, so at 50 km/h a car drawn at the reading trailed 15-25 m behind. Only when matched
+ * to the route and moving; never more than 40 m ahead, and never past the end.
+ */
+export function leadAlong(state: TrackState, total: number, now: number, glideS: number): number {
+  const fix = state.lastFix
+  if (!state.snapped || state.stopped || !fix || state.speed == null || state.speed < 2) return state.along
+  const ageS = Math.min(Math.max((now - fix.time) / 1000, 0), 1.5)
+  return Math.min(total, state.along + Math.min(state.speed * (ageS + glideS), 40))
+}

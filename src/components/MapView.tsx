@@ -28,6 +28,7 @@ import { withRoadFixes } from '../lib/roadStyle'
 import { attachGlobeSpin } from '../lib/globeSpin'
 import { ROAD_REPORT_TYPES, type RoadReport } from '../lib/roadReports'
 import { OCEAN_LAYER, nearestSouthernOcean, oceanFilter, withWorldLabels } from '../lib/worldLabels'
+import { shownPosition, SNAP_MIN_MPS, type Motion } from '../lib/roadSnap'
 
 export interface Layers {
   restrooms: boolean
@@ -78,6 +79,8 @@ interface Props {
   myStale?: boolean
   /** Which way you face (compass, or direction of travel), in degrees; null when unknown. */
   myHeading?: number | null
+  /** Speed and direction of travel of the latest reading, to keep the dot on the road and current. */
+  myMotion?: Motion | null
   /** Keep the camera centered on myLocation as it moves. */
   follow: boolean
   /** Turn-by-turn mode: close-up camera that points the way you're heading. */
@@ -167,27 +170,41 @@ const GLIDE_MS = 1000
  * Move the position marker smoothly to a new fix and turn it the short way round, so a car or
  * arrow drives along instead of jumping. Big jumps (a first fix, a GPS glitch) snap straight there.
  */
-function glideMarker(m: maplibregl.Marker, to: LngLat, toRot: number, state: { current: { raf: number } }) {
+function glideMarker(m: maplibregl.Marker, to: LngLat, toRot: number, state: { current: GlideState }) {
   cancelAnimationFrame(state.current.raf)
-  const fromLL = m.getLngLat()
-  const from: LngLat = [fromLL.lng, fromLL.lat]
+  const now = performance.now()
+  const g = state.current
   const fromRot = m.getRotation()
   const turn = ((toRot - fromRot + 540) % 360) - 180
+  // Same destination, only the heading changed (the compass updates several times a second):
+  // keep the position glide where it is instead of restarting it, which held the dot back.
+  const samePlace = g.to != null && g.to[0] === to[0] && g.to[1] === to[1]
+  if (!samePlace) {
+    const fromLL = m.getLngLat()
+    g.from = [fromLL.lng, fromLL.lat]
+    g.to = to
+    g.start = now
+  }
+  const from = g.from ?? to
   if (distanceMeters(from, to) > 300 || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    g.from = to
     m.setLngLat(to); m.setRotation(toRot); return
   }
-  const start = performance.now()
-  const step = (now: number) => {
-    const t = Math.min(1, (now - start) / GLIDE_MS)
+  const rotStart = now
+  const step = (t: number) => {
+    const p = Math.min(1, (t - g.start) / GLIDE_MS)
     // Rotation eases quickly at first so turns feel responsive; position moves at a steady speed
     // to match the camera, which follows linearly over the same time.
-    const r = 1 - (1 - t) * (1 - t)
-    m.setLngLat([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t])
+    const rt = Math.min(1, (t - rotStart) / GLIDE_MS)
+    const r = 1 - (1 - rt) * (1 - rt)
+    m.setLngLat([from[0] + (to[0] - from[0]) * p, from[1] + (to[1] - from[1]) * p])
     m.setRotation(fromRot + turn * r)
-    if (t < 1) state.current.raf = requestAnimationFrame(step)
+    if (p < 1 || rt < 1) g.raf = requestAnimationFrame(step)
   }
-  state.current.raf = requestAnimationFrame(step)
+  g.raf = requestAnimationFrame(step)
 }
+
+interface GlideState { raf: number; from?: LngLat; to?: LngLat; start: number }
 
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
@@ -196,7 +213,7 @@ function escapeHtml(s: string): string {
 export function MapView(props: Props) {
   const { related = [], activeRelatedId = null, onRelatedClick, dimOthers = false, markLabel = null } = props
   const { roadReports = [], activeRoadReportId = null, onRoadReportClick } = props
-  const { navView = null, routeProgress = null, lastMile = null, myStale = false, myHeading = null, onCurrentRoad } = props
+  const { navView = null, routeProgress = null, lastMile = null, myStale = false, myHeading = null, myMotion = null, onCurrentRoad } = props
   const { access, reports, route, from, to, stops, layers, flyTo, markPin, pickMode, signals, famous, onFamousClick, places, selectedPlaceId, myLocation, myAccuracy, follow, navigating = false, navBearing = 0, marker = 'dot', fitTo, onPlaceClick, onMapClick, onMapContext, onPinDrag, onViewChange, onUserMove, worldview, nameView, mapStyle, units, myPins, myPinFocus = null } = props
   const container = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MlMap | null>(null)
@@ -823,12 +840,35 @@ export function MapView(props: Props) {
     return () => { map.off('style.load', apply) }
   }, [dimOthers, ready])
 
+  // Where to draw you when not navigating: at riding/driving speed, on the road you're on and
+  // ahead by how far you travel while the dot glides (see roadSnap.ts); otherwise the reading.
+  const [meShown, setMeShown] = useState<LngLat | null>(null)
+  const meRoad = useRef<{ road: number | null; lines: LngLat[][] }>({ road: null, lines: [] })
+  useEffect(() => {
+    const map = mapRef.current
+    if (!myLocation) { setMeShown(null); return }
+    let roads: LngLat[][] = []
+    if (map && ready && !navigating && myMotion?.speed != null && myMotion.speed >= SNAP_MIN_MPS) {
+      roads = tileRoadsNear(map, myLocation)
+        .filter((r) => DRIVABLE.has(String(r.props.class ?? '')))
+        .flatMap((r) => r.lines)
+    }
+    // Keep "the road you were on" meaningful across readings by matching its geometry.
+    const prev = meRoad.current
+    const prevLine = prev.road != null ? prev.lines[prev.road] : null
+    const prevIdx = prevLine ? roads.findIndex((l) => l.length === prevLine.length && l[0][0] === prevLine[0][0] && l[0][1] === prevLine[0][1]) : -1
+    const r = shownPosition(myLocation, navigating ? null : myMotion, roads, Date.now(), GLIDE_MS / 1000, prevIdx >= 0 ? prevIdx : null)
+    meRoad.current = { road: r.road, lines: roads }
+    setMeShown(r.at)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myLocation?.[0], myLocation?.[1], myMotion?.time, navigating, ready])
+
   useEffect(() => {
     if (!ready) return
     // While driving, the car sits on the road; a wide circle there is just noise.
-    const show = myLocation && !navigating
-    setData('me', show ? { type: 'FeatureCollection', features: [point(myLocation, { acc: myAccuracy ?? 0, stale: myStale })] } : empty)
-  }, [myLocation, myAccuracy, myStale, navigating, ready])
+    const show = meShown && !navigating
+    setData('me', show ? { type: 'FeatureCollection', features: [point(meShown, { acc: myAccuracy ?? 0, stale: myStale })] } : empty)
+  }, [meShown, myAccuracy, myStale, navigating, ready])
 
   // Which way you're heading: the route's direction while navigating, otherwise worked out from
   // the compass or direction of travel, else how you've moved (ignoring wobble inside the
@@ -847,11 +887,11 @@ export function MapView(props: Props) {
   }, [myLocation])
   const heading = navigating ? (navView?.bearing ?? navBearing) : myHeading ?? movedHeading
   // While navigating, draw the car where the tracker puts it: on the road when matched.
-  const markerAt = navigating && navView ? navView.at : myLocation
+  const markerAt = navigating && navView ? navView.at : meShown ?? myLocation
 
   // Your position marker. Arrow-like markers turn with the map so they point the real direction.
   const meMarker = useRef<maplibregl.Marker | null>(null)
-  const glide = useRef({ raf: 0 })
+  const glide = useRef<GlideState>({ raf: 0, start: 0 })
   useEffect(() => {
     const map = mapRef.current
     if (!ready || !map) return
@@ -1097,6 +1137,9 @@ function applyNames(map: MlMap, nameView: string | null) {
 }
 
 const NO_NAMES: Record<number, string> = {}
+
+/** OpenMapTiles road classes a car or bike drives on (not paths, tracks, rail or ferries). */
+const DRIVABLE = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'service', 'busway', 'raceway'])
 
 /** Road lines from the base map's tiles near a spot (OpenMapTiles transportation layers). */
 function tileRoadsNear(map: MlMap, at: LngLat): TileRoadLine[] {
