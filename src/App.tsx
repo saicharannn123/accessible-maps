@@ -23,7 +23,9 @@ import { loadSignals, SIGNAL_MIN_ZOOM, type Signal } from './lib/signals'
 import { loadFamous, FAMOUS_MIN_ZOOM, FAMOUS_MAX_ZOOM, type FamousPlace } from './lib/famous'
 import { addHistory, loadHistory, saveHistory, type HistoryEntry, type HistoryItem } from './lib/history'
 import { planRoute } from './lib/routing'
-import { stepPositions } from './lib/navigation'
+import { bearingDeg, stepPositions } from './lib/navigation'
+import { continueText, destinationSide, facingAway, guidanceStage, guidanceText, lower, STAGE_RANK, stageDistances, type GuideStage } from './lib/voiceGuide'
+import { LaneGuide } from './components/LaneGuide'
 import { alongTable as trackAlong, driveZoom, leadAlong, pointAt, gpsQuality, initialTrack, progressOf, trackFix, type TrackFix, type TrackState } from './lib/navTracker'
 import { ROAD_REPORT_IDS, ROAD_REPORT_TYPES, samplePoints } from './lib/roadReports'
 import { alertsAhead, alertText, alongTable, projectOnLine, roadAt } from './lib/roadAlerts'
@@ -152,7 +154,7 @@ export default function App() {
   // The Directions box a map tap fills: the one you last clicked into, else the destination.
   const [activeField, setActiveField] = useState<'from' | 'to' | `stop-${number}`>('to')
   const [mapMenu, setMapMenu] = useState<{ at: LngLat; x: number; y: number; name: string | null } | null>(null)
-  const [routeState, setRouteState] = useState<{ key: string; route: RouteResult | null; error: string | null }>({ key: '', route: null, error: null })
+  const [routeState, setRouteState] = useState<{ key: string; route: RouteResult | null; error: string | null; stopOffset?: number }>({ key: '', route: null, error: null })
   const [routing, setRouting] = useState(false)
   const [flyTo, setFlyTo] = useState<{ at: LngLat; keepZoom?: boolean; zoom?: number } | null>(null)
   // A fresh object every time, so picking the same place twice still moves the map.
@@ -616,6 +618,8 @@ export default function App() {
   const [rerouteFailed, setRerouteFailed] = useState(false)
   // The direction to hand the router when starting from your live position (set further down).
   const routeHeadingRef = useRef<number | null>(null)
+  // Stops already reached on this trip: a reroute plans only the ones still ahead (set further down).
+  const stopsPassedRef = useRef(0)
 
   const findRoute = async () => {
     if (!fromPlace || !to) return
@@ -623,12 +627,14 @@ export default function App() {
     // A reroute mid-trip keeps showing the old line until the new one arrives.
     setRouting(true); setRouteState((rs) => ({ key, route: navigating && rs.key === key ? rs.route : null, error: null }))
     try {
-      const points = [fromPlace.coords, ...stopPlaces.map((p) => p.coords), to.coords]
+      // Mid-trip, leave out stops you've already reached, or a reroute would send you back to them.
+      const done = navigating ? Math.min(stopsPassedRef.current, stopPlaces.length) : 0
+      const points = [fromPlace.coords, ...stopPlaces.slice(done).map((p) => p.coords), to.coords]
       // From your live position, tell the router which way you're going and how precise the fix
       // is, so it starts you on the right road (not a parallel one-way going the other way).
       const live = from == null
-      const hints = live ? { heading: routeHeadingRef.current, startRadiusMeters: loc.accuracy } : {}
-      setRouteState({ key, route: await planRoute(points, settings, loadRouteAccess, reports, hints), error: null })
+      const hints = live ? { heading: routeHeadingRef.current, startRadiusMeters: loc.accuracy, stopOffset: done } : { stopOffset: done }
+      setRouteState({ key, route: await planRoute(points, settings, loadRouteAccess, reports, hints), error: null, stopOffset: done })
       setRerouteFailed(false)
       if (!navigating) setSheetOpen(true)
       // Skip the moment before a dropped pin gets its street name; the named trip is saved next.
@@ -691,14 +697,27 @@ export default function App() {
   }, [navigating])
   const gps = navigating ? (loc.fix ? gpsQuality(track.lastFix, Math.max(navClock, track.lastFix?.time ?? 0)) : track.quality) : 'none'
   const tracked = navigating && route && track.route === route && track.shown
-  const navBase = tracked ? progressOf(track, route, stepAlong, lineAlong) : null
-  const nav = navBase ? { ...navBase, bearing: track.bearing, offRouteMeters: track.offMeters } : null
   // Where to draw the car along the route: ahead of the last reading by the time the marker glides (leadAlong).
   // Worked out once per reading (track changes only then): recomputing on every render moved the
   // target a little each time and restarted the car's glide, which left it trailing behind.
   const drawnAlong = useMemo(() => (navigating ? leadAlong(track, lineAlong[lineAlong.length - 1] ?? 0, Date.now(), 1) : track.along), [navigating, track, lineAlong])
+  // Distances to the next turn are measured from where the car is drawn, not from the last
+  // reading: at 50 km/h a reading is already 10-20 m behind, so turns were announced late and the
+  // next instruction showed only after you had already turned.
+  const navBase = tracked ? progressOf(drawnAlong > track.along ? { ...track, along: drawnAlong } : track, route, stepAlong, lineAlong) : null
+  const nav = navBase ? { ...navBase, bearing: track.bearing, offRouteMeters: track.offMeters } : null
+  // Stops reached so far: the ones left out of this route plus its "Arrive at stop" steps behind you.
+  const stopsPassed = (routeState.stopOffset ?? 0) + (route && nav
+    ? route.steps.filter((st, i) => st.kind === 'arrive' && i < route.steps.length - 1 && i < nav.nextStep).length : 0)
+  stopsPassedRef.current = navigating ? stopsPassed : 0
   // Before you've moved off, show the first instruction ("Head west on Carter Avenue").
   const atStart = nav != null && track.stopped && track.along < 15 && nav.nextStep === 1 && route != null && route.steps.length > 1
+  // Parked facing the other way (compass when still, GPS course when moving): say to turn around first.
+  const routeStartBearing = route && route.geometry.length > 1 ? bearingDeg(route.geometry[0], pointAt(route.geometry, lineAlong, Math.min(25, lineAlong[lineAlong.length - 1] ?? 0))) : null
+  const turnAround = atStart && settings.travelMode === 'car' && facingAway(myHeading, routeStartBearing)
+  // Which side the destination is on: the router's answer, else worked out from the pin.
+  const lastStep = route?.steps[route.steps.length - 1]
+  const arriveSide = lastStep?.side ?? (route && to ? destinationSide(route.geometry, to.coords) : null)
   routeHeadingRef.current = navigating && track.lastFix ? (track.speed != null && track.speed > 2 ? track.bearing : (track.snapped ? track.bearing : null)) : null
   const say = useCallback((text: string) => {
     try {
@@ -730,15 +749,46 @@ export default function App() {
     const t = window.setTimeout(() => setNavNote(null), 3500)
     return () => window.clearTimeout(t)
   }, [navNote])
-  // Announce each new step once, and arrival.
-  const spoken = useRef('')
+  // Spoken guidance (voiceGuide.ts): each turn is called out early, again shortly before, and at
+  // the turn, at distances that grow with your speed; a long stretch starts with "Continue for".
+  // Each call is said once; a step that starts already close skips the calls it's past.
+  const spoken = useRef<{ key: string; rank: number; at: number }>({ key: '', rank: -1, at: Infinity })
   const navStep = nav && route ? route.steps[nav.nextStep] : null
   useEffect(() => {
-    if (!nav || !navStep) return
-    const key = nav.arrived ? 'arrived' : `${tripKey}|${nav.nextStep}`
-    if (spoken.current === key || gps !== 'good') return
-    spoken.current = key
-    say(nav.arrived ? 'You have arrived.' : `In ${formatDistance(nav.toNextMeters)}, ${navStep.text}`)
+    if (!nav || !navStep || !route || gps !== 'good') return
+    if (nav.arrived) {
+      if (spoken.current.key === 'arrived') return
+      spoken.current = { key: 'arrived', rank: 9, at: 0 }
+      say(`You have arrived.${arriveSide ? ` Your destination is on the ${arriveSide}.` : ''}`)
+      return
+    }
+    const key = `${tripKey}|${route.geometry.length}|${nav.nextStep}`
+    const fresh = spoken.current.key !== key
+    const rank = fresh ? -1 : spoken.current.rank
+    const stage = guidanceStage(nav.toNextMeters, track.speed, settings.travelMode)
+    const isLast = nav.nextStep === route.steps.length - 1
+    // The last step's side, from the pin when the router didn't say.
+    const steps = isLast && arriveSide && !navStep.side ? route.steps.map((st, i) => (i === nav.nextStep ? { ...st, text: `${st.text}, on the ${arriveSide}` } : st)) : route.steps
+    const call = (st: GuideStage) => guidanceText(steps, nav.nextStep, st, nav.toNextMeters, units)
+    // Starting off parked: the first instruction ("Turn around, then head south..."), with the next turn.
+    if (fresh && atStart) {
+      spoken.current = { key, rank: stage ? STAGE_RANK[stage] : 0, at: nav.toNextMeters }
+      say(`${turnAround ? 'Turn around, then ' + lower(route.steps[0].text) : route.steps[0].text}.${stage ? ' Then ' + lower(call(stage)) : ''}`)
+      return
+    }
+    if (stage && STAGE_RANK[stage] > rank) {
+      // Straight-on steps ("Continue onto...") only need the call at the spot; arrival has its own.
+      if (stage !== 'now' && (navStep.kind === 'new name' || navStep.kind === 'continue') && rank < 0 && nav.toNextMeters > 60) return
+      if (stage === 'now' && navStep.kind === 'arrive') return
+      // A call just made a moment ago (short step) already covers this one.
+      const covered = stage === 'prepare' && spoken.current.at - nav.toNextMeters < stageDistances(track.speed, settings.travelMode).prepare * 0.6
+      spoken.current = { key, rank: STAGE_RANK[stage], at: covered ? spoken.current.at : nav.toNextMeters }
+      if (!covered) say(call(stage))
+    } else if (!stage && fresh) {
+      spoken.current = { key, rank: 0, at: Infinity }
+      // How long this road lasts (the route's own road name first; the map's lags a moment after a turn).
+      if (settings.travelMode === 'car' || settings.travelMode === 'bike') say(continueText(route.steps[nav.nextStep - 1]?.road ?? currentRoad, nav.toNextMeters, units))
+    }
   })
   // ---- Community road reports ----
   // Shared reports around you, the map, and your whole route. Faster updates while navigating.
@@ -933,7 +983,9 @@ export default function App() {
         myMotion={loc.course ? { speed: loc.course.speed, heading: loc.course.heading, accuracy: loc.course.accuracy, time: loc.course.at } : null}
         navView={navigating && track.shown ? {
           at: route && track.snapped ? pointAt(route.geometry, lineAlong, drawnAlong) : track.shown,
-          bearing: track.bearing,
+          // A parked car has no direction of travel: at the start, or stopped off the route, point it
+          // the way the phone's compass says (true north); once moving the GPS course and road take over.
+          bearing: track.stopped && (atStart || !track.snapped) && myHeading != null ? myHeading : track.bearing,
           zoom: settings.travelMode === 'car' ? driveZoom(track.speed, nav?.toNextMeters ?? null) : 17.5,
           moving: !track.stopped,
         } : null}
@@ -969,15 +1021,17 @@ export default function App() {
       {navigating && (
         <div className="nav-banner" role="status" aria-live="polite" ref={navBannerRef}>
           {nav?.arrived ? (
-            <><span className="nav-arrow" aria-hidden="true">⚑</span><div className="nav-text"><strong>You have arrived</strong><span>{to?.name}</span></div></>
+            <><span className="nav-arrow" aria-hidden="true">⚑</span><div className="nav-text"><strong>You have arrived</strong><span>{to?.name}</span>
+              {arriveSide && <span className="nav-side">Your destination is on the <b>{arriveSide}</b> {arriveSide === 'left' ? '⬅' : '➡'}</span>}</div></>
           ) : nav && navStep && atStart && route ? (
-            <><span className="nav-arrow" aria-hidden="true">↑</span>
-              <div className="nav-text"><strong>{route.steps[0].text}</strong>
+            <><span className="nav-arrow" aria-hidden="true">{turnAround ? '↶' : '↑'}</span>
+              <div className="nav-text">{turnAround && <span className="nav-turnaround">Turn around</span>}<strong>{route.steps[0].text}</strong>
                 <span className="nav-then">Then in {formatDistance(nav.toNextMeters)}: {navStep.text}</span></div></>
           ) : nav && navStep ? (
             <><span className="nav-arrow" aria-hidden="true">{navStep.icon}</span>
               <div className="nav-text"><span className="nav-dist">{formatDistance(nav.toNextMeters)}</span><strong>{navStep.text}</strong>
-                {route && route.steps[nav.nextStep + 1] && <span className="nav-then">Then: {route.steps[nav.nextStep + 1].text}</span>}</div></>
+                {route && route.steps[nav.nextStep + 1] && <span className="nav-then">Then: {route.steps[nav.nextStep + 1].text}</span>}</div>
+              {navStep.lanes && nav.toNextMeters < 1600 && <LaneGuide lanes={navStep.lanes} />}</>
           ) : (
             <><span className="nav-arrow" aria-hidden="true">◎</span><div className="nav-text"><strong>{loc.status === 'denied' ? 'Location is blocked' : !myLocation ? 'Finding your location…' : 'Finding a route…'}</strong>
               {loc.status === 'denied' && <span>Allow location for this site in your browser settings.</span>}</div></>

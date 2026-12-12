@@ -88,6 +88,14 @@ export interface RouteStep {
   icon: string
   /** Name of the road this step drives along, when the router gives one (matches road reports). */
   road?: string
+  /** The router's maneuver type (turn, off ramp, arrive...), for spoken guidance. */
+  kind?: string
+  /** Turn lanes on the approach to this maneuver, left to right; `use` marks the ones to be in. */
+  lanes?: { dirs: string[]; use: boolean }[]
+  /** Highway exit number ("14A"), when the sign has one. */
+  exit?: string
+  /** Which side of the road the destination (or stop) is on, for arrive steps. */
+  side?: 'left' | 'right'
 }
 
 export interface RouteResult {
