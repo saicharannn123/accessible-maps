@@ -22,6 +22,8 @@ export interface RouteHints {
   heading?: number | null
   /** How far from the start point the router may look for your road (the GPS accuracy). */
   startRadiusMeters?: number | null
+  /** Stops already reached on this trip (a reroute leaves them out): numbers the rest correctly. */
+  stopOffset?: number
 }
 
 /** A route that couldn't be found, with a message that says why in plain words. */
@@ -189,7 +191,7 @@ async function routeWithOsrm(mode: TravelMode, points: LngLat[], hints: RouteHin
   const legs: { steps?: OsrmStep[] }[] = r.legs ?? []
   const lastLegSteps = legs[legs.length - 1]?.steps ?? []
   return {
-    steps: osrmSteps(legs),
+    steps: osrmSteps(legs, hints.stopOffset ?? 0),
     geometry,
     distanceMeters: r.distance,
     durationSeconds: walking ? r.distance / (mode === 'walk' ? WALK_SPEED : ACCESSIBLE_SPEED) : r.duration,
@@ -204,8 +206,19 @@ interface OsrmStep {
   name?: string
   ref?: string
   destinations?: string
+  exits?: string
   maneuver: { type: string; modifier?: string; location: LngLat; exit?: number; bearing_after?: number }
-  intersections?: { classes?: string[] }[]
+  intersections?: { classes?: string[]; lanes?: { valid: boolean; indications: string[] }[] }[]
+}
+
+/** Lanes at the maneuver's intersection, when some (not all) of them are the ones to use. */
+function stepLanes(s: OsrmStep): RouteStep['lanes'] {
+  const lanes = s.intersections?.[0]?.lanes
+  if (!lanes || lanes.length < 2) return undefined
+  const use = lanes.filter((l) => l.valid).length
+  // All lanes valid tells the driver nothing; none valid is bad data.
+  if (use === 0 || use === lanes.length) return undefined
+  return lanes.map((l) => ({ dirs: l.indications?.length ? l.indications : ['none'], use: l.valid }))
 }
 
 const COMPASS = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest']
@@ -220,7 +233,7 @@ const ARROWS: Record<string, string> = {
 const ordinal = (n: number) => `${n}${n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'}`
 
 /** Turn OSRM legs into plain-English steps. Exported for tests. */
-export function osrmSteps(legs: { steps?: OsrmStep[] }[]): RouteStep[] {
+export function osrmSteps(legs: { steps?: OsrmStep[] }[], stopOffset = 0): RouteStep[] {
   const out: RouteStep[] = []
   legs.forEach((leg, li) => {
     for (const s of leg.steps ?? []) {
@@ -229,12 +242,18 @@ export function osrmSteps(legs: { steps?: OsrmStep[] }[]): RouteStep[] {
       const onto = road ? ` onto ${road}` : ''
       const on = road ? ` on ${road}` : ''
       const dir = modifier && modifier !== 'straight' ? modifier : null
+      // Exit numbers on the sign ("14A"); OSRM lists several with ";" when a ramp serves more than one.
+      const exitNo = s.exits ? s.exits.split(';')[0].trim() : ''
+      const side = type === 'arrive' && (modifier?.includes('left') || modifier?.includes('right')) ? (modifier.includes('left') ? 'left' as const : 'right' as const) : undefined
+      // Signs can list four or five places; the first two are what a driver reads.
+      const toward = s.destinations ? s.destinations.split(',').slice(0, 2).map((x) => x.trim()).join(', ') : ''
       let text: string
       if (type === 'depart') text = `Head ${s.maneuver.bearing_after != null ? compassWord(s.maneuver.bearing_after) : 'out'}${on}`
       else if (type === 'arrive') {
         // A multi-stop trip has one leg per stop; only the last one is the destination.
-        if (li < legs.length - 1) text = `Arrive at stop ${li + 1}`
-        else text = 'Arrive at your destination'
+        const onSide = side ? `, on the ${side}` : ''
+        if (li < legs.length - 1) text = `Arrive at stop ${li + 1 + stopOffset}${onSide}`
+        else text = `Arrive at your destination${onSide}`
       } else if (type === 'roundabout' || type === 'rotary') text = `At the roundabout, take the ${exit ? ordinal(exit) + ' ' : ''}exit${onto}`
       else if (type === 'exit roundabout' || type === 'exit rotary') text = `Leave the roundabout${onto}`
       else if (modifier === 'uturn') text = `Make a U-turn${on}`
@@ -244,12 +263,14 @@ export function osrmSteps(legs: { steps?: OsrmStep[] }[]): RouteStep[] {
         text = `Continue${onto || on}`
       } else if (type === 'fork') text = `Keep ${dir?.includes('left') ? 'left' : 'right'} at the fork${onto}`
       else if (type === 'merge') text = `Merge${dir ? ' ' + dir.replace('slight ', '') : ''}${onto}`
-      else if (type === 'on ramp') text = `Take the ramp${dir ? ' on the ' + dir.replace(/^(slight|sharp) /, '') : ''}${s.destinations ? ' toward ' + s.destinations : ''}`
-      else if (type === 'off ramp') text = `Take the exit${dir ? ' on the ' + dir.replace(/^(slight|sharp) /, '') : ''}${s.destinations ? ' toward ' + s.destinations : onto}`
+      else if (type === 'on ramp') text = `Take the ramp${dir ? ' on the ' + dir.replace(/^(slight|sharp) /, '') : ''}${toward ? ' toward ' + toward : ''}`
+      else if (type === 'off ramp') text = `Take ${exitNo ? 'exit ' + exitNo : 'the exit'}${dir ? ' on the ' + dir.replace(/^(slight|sharp) /, '') : ''}${toward ? ' toward ' + toward : onto}`
       else if (type === 'end of road') text = `At the end of the road, turn ${dir?.includes('left') ? 'left' : 'right'}${onto}`
       else text = `${dir?.startsWith('slight') ? 'Bear' : 'Turn'} ${dir?.replace(/^(slight|sharp) /, '')}${onto}`
       const icon = type === 'depart' ? '●' : type === 'arrive' ? '⚑' : type.includes('roundabout') || type.includes('rotary') ? '⟳' : ARROWS[modifier ?? 'straight'] ?? '↑'
-      out.push({ text, distanceMeters: s.distance, coords: location, icon, ...(road ? { road } : {}) })
+      const lanes = stepLanes(s)
+      out.push({ text, distanceMeters: s.distance, coords: location, icon, kind: type, ...(road ? { road } : {}),
+        ...(lanes ? { lanes } : {}), ...(exitNo ? { exit: exitNo } : {}), ...(side ? { side } : {}) })
     }
   })
   return out
