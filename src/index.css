@@ -227,6 +227,7 @@ section h2 { font-size: 1rem; margin: 8px 0 0; }
 .gps-tip { margin-top: 6px; background: #fff; border-radius: 14px; padding: 10px 12px; font-size: .82rem; line-height: 1.4; color: #2b2350;
   box-shadow: 0 6px 18px rgba(23,18,58,.25); }
 .gps-tip p { margin: 0 0 6px; }
+.gps-tip .gps-placed { margin: 6px 0 0; color: #4b3f8a; }
 .gps-tip ul { margin: 0; padding-left: 18px; }
 .gps-tip li { margin: 3px 0; }
 .search-area {

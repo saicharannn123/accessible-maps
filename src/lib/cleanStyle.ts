@@ -54,8 +54,8 @@ const SIGNATURE: Palette = {
   hospital: '#fbe0ea',
   school: '#f3ebdd',
   cemetery: '#d3ebdf',
-  building: '#e4ddf3',
-  buildingLine: '#d2c8ea',
+  building: '#dcd1f2',
+  buildingLine: '#c4b5e8',
   minor: '#ffffff',
   minorCase: '#ddd5f0',
   secondary: '#ffffff',
@@ -107,7 +107,12 @@ function restyle(style: StyleSpecification, C: Palette, walkways: boolean): Styl
     else if (id === 'landuse_cemetery') paint(l, { 'fill-color': C.cemetery })
     else if (id === 'water') paint(l, { 'fill-color': C.water })
     else if (l.type === 'line' && id.startsWith('waterway')) paint(l, { 'line-color': C.water })
-    else if (id === 'building') paint(l, { 'fill-color': C.building, 'fill-outline-color': C.buildingLine })
+    else if (id === 'building') {
+      // The base style stops flat buildings at z14 and draws 3D ones above; we hide the 3D ones, so
+      // keep the flat ones at every zoom (without this no building showed when zoomed in).
+      delete l.maxzoom
+      paint(l, { 'fill-color': C.building, 'fill-outline-color': C.buildingLine })
+    }
     else if (l.type === 'line' && /^(road|bridge|tunnel)_/.test(id)) {
       const casing = id.endsWith('_casing')
       let color: string | null = null
