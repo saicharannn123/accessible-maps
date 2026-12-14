@@ -49,3 +49,14 @@ describe('signatureStyle', () => {
     expect(validateStyleMin({ ...out, sources: { v: { type: 'vector', url: 'x' }, ne: { type: 'raster', url: 'y' } } })).toEqual([])
   })
 })
+
+describe('buildings when zoomed in', () => {
+  it('keeps flat buildings past z14 (the hidden 3D layer used to take over there)', () => {
+    const withB = { ...base, layers: [...base.layers, { id: 'building', type: 'fill', source: 'v', 'source-layer': 'building', minzoom: 13, maxzoom: 14, paint: {} }] } as unknown as StyleSpecification
+    for (const out of [cleanStyle(withB), signatureStyle(withB)]) {
+      const b = out.layers.find((l) => l.id === 'building')!
+      expect(b.maxzoom).toBeUndefined()
+      expect(b.minzoom).toBe(13)
+    }
+  })
+})

@@ -28,7 +28,8 @@ import { withRoadFixes } from '../lib/roadStyle'
 import { attachGlobeSpin } from '../lib/globeSpin'
 import { ROAD_REPORT_TYPES, type RoadReport } from '../lib/roadReports'
 import { OCEAN_LAYER, nearestSouthernOcean, oceanFilter, withWorldLabels } from '../lib/worldLabels'
-import { shownPosition, SNAP_MIN_MPS, type Motion } from '../lib/roadSnap'
+import { LEAD_MIN_MPS, offset, shownPosition, SNAP_MIN_MPS, type Motion } from '../lib/roadSnap'
+import { snapToBuilding, snapWhileWalking, STILL_MAX_MPS, type Footprint } from '../lib/placeSnap'
 
 export interface Layers {
   restrooms: boolean
@@ -96,6 +97,8 @@ interface Props {
   lastMile?: { from: LngLat; to: LngLat } | null
   /** While navigating: the name of the road you're on now (or what kind of way it is), or null. */
   onCurrentRoad?: (name: string | null) => void
+  /** Where the dot was placed: in a building, on a street/path, or at the reading itself. */
+  onPlaced?: (where: 'building' | 'road' | null) => void
   /** How to draw your own position. */
   marker?: DrawnMarker
   /** The visitor dragged or zoomed the map themselves. */
@@ -213,7 +216,7 @@ function escapeHtml(s: string): string {
 export function MapView(props: Props) {
   const { related = [], activeRelatedId = null, onRelatedClick, dimOthers = false, markLabel = null } = props
   const { roadReports = [], activeRoadReportId = null, onRoadReportClick } = props
-  const { navView = null, routeProgress = null, lastMile = null, myStale = false, myHeading = null, myMotion = null, onCurrentRoad } = props
+  const { navView = null, routeProgress = null, lastMile = null, myStale = false, myHeading = null, myMotion = null, onCurrentRoad, onPlaced } = props
   const { access, reports, route, from, to, stops, layers, flyTo, markPin, pickMode, signals, famous, onFamousClick, places, selectedPlaceId, myLocation, myAccuracy, follow, navigating = false, navBearing = 0, marker = 'dot', fitTo, onPlaceClick, onMapClick, onMapContext, onPinDrag, onViewChange, onUserMove, worldview, nameView, mapStyle, units, myPins, myPinFocus = null } = props
   const container = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MlMap | null>(null)
@@ -840,28 +843,75 @@ export function MapView(props: Props) {
     return () => { map.off('style.load', apply) }
   }, [dimOthers, ready])
 
-  // Where to draw you when not navigating: at riding/driving speed, on the road you're on and
-  // ahead by how far you travel while the dot glides (see roadSnap.ts); otherwise the reading.
+  // Where to draw you when not navigating (see roadSnap.ts and placeSnap.ts):
+  // - driving/riding (>= 4 m/s): on the road you're on, ahead by how far you go while the dot glides;
+  // - walking: on the street or path you're walking along;
+  // - standing still: inside the building you're in (or at), when one is within the accuracy.
+  // Otherwise the reading itself. The accuracy circle keeps the size the phone reports.
   const [meShown, setMeShown] = useState<LngLat | null>(null)
   const meRoad = useRef<{ road: number | null; lines: LngLat[][] }>({ road: null, lines: [] })
+  const meBuilding = useRef<Footprint | null>(null)
+  const placedRef = useRef(onPlaced)
+  useEffect(() => { placedRef.current = onPlaced }, [onPlaced])
+  // Tiles arrive after the first reading, and a phone standing still sends few readings: place the
+  // dot again once the map has finished loading what's on screen.
+  const [tilesTick, setTilesTick] = useState(0)
   useEffect(() => {
     const map = mapRef.current
-    if (!myLocation) { setMeShown(null); return }
-    let roads: LngLat[][] = []
-    if (map && ready && !navigating && myMotion?.speed != null && myMotion.speed >= SNAP_MIN_MPS) {
-      roads = tileRoadsNear(map, myLocation)
-        .filter((r) => DRIVABLE.has(String(r.props.class ?? '')))
-        .flatMap((r) => r.lines)
-    }
-    // Keep "the road you were on" meaningful across readings by matching its geometry.
+    if (!ready || !map) return
+    const bump = () => setTilesTick((t) => t + 1)
+    map.on('idle', bump)
+    return () => { map.off('idle', bump) }
+  }, [ready])
+  useEffect(() => {
+    const map = mapRef.current
+    if (!myLocation) { setMeShown(null); placedRef.current?.(null); return }
+    const speed = navigating ? null : myMotion?.speed ?? null
+    const heading = myMotion?.heading ?? null
+    const fresh = !!myMotion && Date.now() - myMotion.time < 15000
+    const tiles = !!map && ready && !navigating
+    let at: LngLat = myLocation
+    let where: 'building' | 'road' | null = null
+    let road: number | null = null
+    let lines: LngLat[][] = []
     const prev = meRoad.current
     const prevLine = prev.road != null ? prev.lines[prev.road] : null
-    const prevIdx = prevLine ? roads.findIndex((l) => l.length === prevLine.length && l[0][0] === prevLine[0][0] && l[0][1] === prevLine[0][1]) : -1
-    const r = shownPosition(myLocation, navigating ? null : myMotion, roads, Date.now(), GLIDE_MS / 1000, prevIdx >= 0 ? prevIdx : null)
-    meRoad.current = { road: r.road, lines: roads }
-    setMeShown(r.at)
+    const sameLine = (l: LngLat[]) => !!prevLine && l.length === prevLine.length && l[0][0] === prevLine[0][0] && l[0][1] === prevLine[0][1]
+    if (navigating) {
+      // The car is drawn by the navigation tracker.
+    } else if (fresh && speed != null && speed >= SNAP_MIN_MPS) {
+      if (tiles) lines = tileRoadsNear(map!, myLocation).filter((r) => DRIVABLE.has(String(r.props.class ?? ''))).flatMap((r) => r.lines)
+      const prevIdx = lines.findIndex(sameLine)
+      const r = shownPosition(myLocation, myMotion, lines, Date.now(), GLIDE_MS / 1000, prevIdx >= 0 ? prevIdx : null)
+      at = r.at; road = r.road
+      if (road != null) where = 'road'
+    } else if (fresh && speed != null && speed >= STILL_MAX_MPS && heading != null) {
+      if (tiles) lines = tileRoadsNear(map!, myLocation).filter((r) => WALKABLE_SKIP.has(String(r.props.class ?? '')) === false).flatMap((r) => r.lines)
+      const prevIdx = lines.findIndex(sameLine)
+      const snap = snapWhileWalking(myLocation, heading, myMotion!.accuracy, lines, prevIdx >= 0 ? prevIdx : null)
+      if (snap) {
+        road = snap.road; where = 'road'
+        at = snap.at
+        if (speed >= LEAD_MIN_MPS) {
+          // Riding a bike or jogging: a little ahead, like the driving dot (kept short: paths bend).
+          const ageS = Math.min(Math.max((Date.now() - myMotion!.time) / 1000, 0), 1.5)
+          at = offset(snap.at, snap.bearing, Math.min(speed * (ageS + GLIDE_MS / 1000), 10))
+        }
+      }
+      meBuilding.current = null
+    } else if (tiles && myAccuracy != null) {
+      const buildings = tileBuildingsNear(map!, myLocation, 60)
+      const last = meBuilding.current
+      const prevB = last ? buildings.findIndex((b) => sameFootprint(b, last)) : -1
+      const snap = snapToBuilding(myLocation, myAccuracy, buildings, prevB >= 0 ? prevB : null)
+      meBuilding.current = snap ? buildings[snap.building] : null
+      if (snap) { at = snap.at; where = 'building' }
+    }
+    meRoad.current = { road, lines }
+    setMeShown((old) => (old && old[0] === at[0] && old[1] === at[1] ? old : at))
+    placedRef.current?.(where)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [myLocation?.[0], myLocation?.[1], myMotion?.time, navigating, ready])
+  }, [myLocation?.[0], myLocation?.[1], myMotion?.time, myAccuracy, navigating, ready, tilesTick])
 
   useEffect(() => {
     if (!ready) return
@@ -1140,6 +1190,38 @@ const NO_NAMES: Record<number, string> = {}
 
 /** OpenMapTiles road classes a car or bike drives on (not paths, tracks, rail or ferries). */
 const DRIVABLE = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'service', 'busway', 'raceway'])
+
+/** Ways nobody walks or rides along (a walker on them is really on the street beside them). */
+const WALKABLE_SKIP = new Set(['motorway', 'trunk', 'rail', 'transit', 'ferry', 'aerialway', 'raceway'])
+
+function sameFootprint(a: Footprint, b: Footprint): boolean {
+  const ra = a[0], rb = b[0]
+  return !!ra && !!rb && ra.length === rb.length && ra[0][0] === rb[0][0] && ra[0][1] === rb[0][1]
+}
+
+/** Building footprints from the base map's tiles within `meters` of a spot. */
+function tileBuildingsNear(map: MlMap, at: LngLat, meters: number): Footprint[] {
+  const sources = map.getStyle()?.sources ?? {}
+  const src = sources.openmaptiles ? 'openmaptiles' : Object.keys(sources).find((k) => sources[k].type === 'vector')
+  if (!src) return []
+  const dLat = meters / 110540, dLng = meters / (111320 * Math.max(Math.cos((at[1] * Math.PI) / 180), 0.1))
+  let feats: ReturnType<MlMap['querySourceFeatures']> = []
+  try { feats = map.querySourceFeatures(src, { sourceLayer: 'building' }) } catch { return [] }
+  const out: Footprint[] = []
+  for (const f of feats) {
+    const g = f.geometry
+    // Planetiler merges a tile's buildings into one MultiPolygon: look at each building on its own.
+    const polys = g.type === 'Polygon' ? [g.coordinates as LngLat[][]] : g.type === 'MultiPolygon' ? (g.coordinates as LngLat[][][]) : []
+    for (const poly of polys) {
+      const ring = poly[0]
+      if (!ring || ring.length < 4) continue
+      let w = Infinity, e = -Infinity, so = Infinity, n = -Infinity
+      for (const c of ring) { if (c[0] < w) w = c[0]; if (c[0] > e) e = c[0]; if (c[1] < so) so = c[1]; if (c[1] > n) n = c[1] }
+      if (w - dLng <= at[0] && e + dLng >= at[0] && so - dLat <= at[1] && n + dLat >= at[1]) out.push(poly)
+    }
+  }
+  return out
+}
 
 /** Road lines from the base map's tiles near a spot (OpenMapTiles transportation layers). */
 function tileRoadsNear(map: MlMap, at: LngLat): TileRoadLine[] {

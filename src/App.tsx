@@ -102,6 +102,7 @@ export default function App() {
   const decl = useMemo(() => (declLat == null || declLng == null ? 0 : declination(declLat, declLng)), [declLat, declLng])
   const myHeading = chooseHeading(loc.course ?? loc.fix, trueHeading(compass.heading, decl))
   const [gpsTip, setGpsTip] = useState(false)
+  const [mePlaced, setMePlaced] = useState<'building' | 'road' | null>(null)
   // Keep the map on the visitor while they move, until they pan away themselves.
   const [follow, setFollow] = useState(true)
   const [mapCenter, setMapCenter] = useState<LngLat>(PILOT_CITY.center)
@@ -930,6 +931,7 @@ export default function App() {
         follow={follow && loc.status === 'live'}
         navigating={navigating}
         navBearing={nav?.bearing ?? 0}
+        onPlaced={setMePlaced}
         myMotion={loc.course ? { speed: loc.course.speed, heading: loc.course.heading, accuracy: loc.course.accuracy, time: loc.course.at } : null}
         navView={navigating && track.shown ? {
           at: route && track.snapped ? pointAt(route.geometry, lineAlong, drawnAlong) : track.shown,
@@ -1102,7 +1104,7 @@ export default function App() {
       </button>
 
       {loc.status === 'live' && loc.accuracy != null && !navigating && (
-        <GpsChip accuracy={loc.accuracy} stale={loc.stale} units={units} open={gpsTip} onToggle={() => setGpsTip((o) => !o)} />
+        <GpsChip accuracy={loc.accuracy} stale={loc.stale} units={units} open={gpsTip} placed={mePlaced} onToggle={() => setGpsTip((o) => !o)} />
       )}
 
       {tab === 'nearby' && movedAway && (
@@ -1644,7 +1646,7 @@ function OpenLine({ status, compact = false }: { status: ReturnType<typeof openS
 }
 
 /** How exact your dot is right now, next to the locate button. Tap for tips when it's rough. */
-function GpsChip({ accuracy, stale, units, open, onToggle }: { accuracy: number; stale: boolean; units: DistanceUnits; open: boolean; onToggle: () => void }) {
+function GpsChip({ accuracy, stale, units, open, placed, onToggle }: { accuracy: number; stale: boolean; units: DistanceUnits; open: boolean; placed: 'building' | 'road' | null; onToggle: () => void }) {
   const q = gpsQualityOf(accuracy) ?? 'rough'
   const radius = formatAccuracy(accuracy, units)
   const label = stale ? 'Location paused' : q === 'good' ? `GPS ±${radius}` : q === 'fair' ? `±${radius}` : `Rough ±${radius}`
@@ -1674,6 +1676,8 @@ function GpsChip({ accuracy, stale, units, open, onToggle }: { accuracy: number;
               </ul>
             </>
           )}
+          {!stale && placed === 'building' && <p className="gps-placed">Your dot is drawn inside the building you're in or next to. Phones can't tell the room or floor, so the circle still shows the full range.</p>}
+          {!stale && placed === 'road' && <p className="gps-placed">You're moving, so your dot is kept on the street or path you're on.</p>}
         </div>
       )}
     </div>
